@@ -516,6 +516,65 @@ assert_grep "Abbruch fragt nach dem Netz"           "$out" 'Internetverbindung'
 fi
 
 # ==============================================================================
+if want space; then
+echo; echo "== Platzprüfung =="
+sed -n '/^# =====================\[ Platzprüfung \]/,/^list_existing_backups_oldest_first() {/p' "$SCRIPT" \
+  | head -n -1 > "$WORK/space.sh"
+cat > "$WORK/spacerun.sh" <<'EOF'
+set -uo pipefail
+LANG_CHOICE=de
+M() { echo "$1"; }
+msg() { echo "$1"; }
+die() { echo "FEHLER: $1" >&2; exit 1; }
+has_cmd() { command -v "$1" >/dev/null 2>&1; }
+need_cmd() { :; }
+have_tty() { return 1; }
+ASK() { return 1; }
+source "$SPACE_SH"
+"$@"
+EOF
+srun() { SPACE_SH="$WORK/space.sh" bash "$WORK/spacerun.sh" "$@"; }
+
+if command -v zstd >/dev/null 2>&1; then
+  # 7 von 16 Bereichen Nullen, 9 Zufall: erwartet 9/16 = 562,5 Promille
+  IMG="$WORK/mix.img"; : > "$IMG"
+  for i in $(seq 1 16); do
+    if (( i % 5 < 2 )); then head -c 4M /dev/zero >> "$IMG"; else head -c 4M /dev/urandom >> "$IMG"; fi
+  done
+  read -r r se <<< "$(SPACE_SAMPLE_COUNT=64 SPACE_SAMPLE_CHUNK_MIB=1 srun sample_compression_permille "$IMG" "$(stat -c %s "$IMG")")"
+  assert_ok  "Gemisch: Rate nahe 9/16"            test "${r:-0}" -ge 520 -a "${r:-0}" -le 610
+  assert_ok  "Gemisch: Standardfehler gemeldet"   test "${se:-0}" -ge 30 -a "${se:-0}" -le 90
+
+  head -c 32M /dev/zero > "$WORK/zero.img"
+  read -r r se <<< "$(SPACE_SAMPLE_COUNT=16 srun sample_compression_permille "$WORK/zero.img" $((32*1024*1024)))"
+  assert_eq  "Nullen: Rate nicht 0 (sonst 'nicht messbar')" "$r" "1"
+  assert_eq  "Nullen: keine Streuung"             "$se" "0"
+else
+  skip "Kompressions-Stichproben" "zstd nicht installiert"
+fi
+
+assert_eq "Prozent mit Nachkommastelle"  "$(srun permille_pct 423)" "42,3"
+
+# Ohne Terminal wird nicht gefragt, sondern mit Hinweis auf --force-space abgebrochen.
+out="$(srun low_space_abort_or_warn "zu wenig" "too little" 2>&1)"; rc=$?
+assert_eq   "knapp ohne TTY -> Abbruch"       "$rc" "1"
+assert_grep "Abbruch nennt --force-space"     "$out" 'force-space'
+out="$(ALLOW_LOW_SPACE=1 srun low_space_abort_or_warn "zu wenig" "too little" 2>&1)"; rc=$?
+assert_eq   "--force-space startet trotzdem"  "$rc" "0"
+
+# LUKS ohne discard: konkrete Anleitung statt allgemeiner Hinweis.
+LB="$WORK/lsblkbin"; mkdir -p "$LB"
+printf '#!/bin/bash\nprintf "nvme0n1 disk 2199023255552\\nnvme0n1p3 part 2199023255552\\ncryptroot crypt 0\\nvg0-root lvm 0\\nvg0-root lvm 0\\n"\n' > "$LB/lsblk"
+chmod +x "$LB/lsblk"
+out="$(PATH="$LB:$PATH" DISK=/dev/nvme0n1 srun low_space_hints)"
+assert_grep "ohne discard: Container benannt" "$out" 'cryptroot'
+assert_grep "ohne discard: crypttab-Anleitung" "$out" 'luks,discard'
+assert_grep "ohne discard: fstrim genannt"    "$out" 'fstrim'
+printf '#!/bin/bash\nprintf "sda disk 2147450880\\nsda1 part 2147450880\\n"\n' > "$LB/lsblk"
+assert_eq   "ohne LUKS: kein Hinweis"         "$(PATH="$LB:$PATH" DISK=/dev/sda srun low_space_hints)" ""
+fi
+
+# ==============================================================================
 if want cow; then
 echo; echo "== COW-Planung (klassischer Snapshot) =="
 extract_section "$SCRIPT" 'pb_align_mib() {' '}'  > "$WORK/cow.sh"

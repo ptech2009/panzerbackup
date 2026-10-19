@@ -2,6 +2,18 @@
 
 All notable changes to this project are documented here.
 
+## v3.0.6 - 2026-10-19
+
+A RAW backup of a 1.9 TiB disk was refused for a 1 TB target with 870 GiB free, because the space estimate asked for 926 GiB — and in the menu there was no way past that refusal.
+
+- **The estimate measures its own uncertainty.** An image of a LUKS disk is a mix of zeros (never written or trimmed) and ciphertext, so each sample is essentially a coin toss, and 64 samples of 8 MiB left a standard error of around ±6 % of the raw size; the flat 15 % margin was then barely one standard error. Panzerbackup now takes 1024 samples of 1 MiB (same order of reading time, about seven seconds on an NVMe), reports rate and standard error (`42,3 % ± 1,5 %`), and reserves twice the measured standard error plus a fixed 5 %. On the case above this asks for roughly 900 GiB instead of 926 GiB — and for a reason that can be read off the screen. `SPACE_SAMPLE_SIGMA` and `SPACE_RAW_SAFETY_PERCENT` tune it; an explicitly set `SPACE_SAFETY_PERCENT` still applies to RAW mode as before. PVE-DR keeps its 15 %.
+- **The root reserve of ext2/3/4 counts as free.** `df` reports the space for ordinary users; ext4 holds back another 5 % for root by default. The backup writes as root and may use it — on a 1 TB target that is about 46 GiB that were simply not counted.
+- **Low space is a question, not a dead end.** In the menu, Panzerbackup now shows the expected size without reserve next to the free space and asks whether to start anyway. Before, the only way past was `--force-space`, which the menu cannot pass. Without a terminal it still refuses and points to `--force-space`.
+- **A LUKS container without TRIM is named as the cause.** If the source disk supports discard but the dm-crypt mapping does not pass it through, every block ever deleted stays ciphertext and is backed up uncompressed — the backup grows with everything that ever lived on the disk, which is how a target that used to fit stops fitting. The refusal now names the container and the three steps to fix it (`discard` in `/etc/crypttab`, `update-initramfs`, `fstrim -av`). The generic LUKS note appears only where there actually is LUKS.
+- **An all-zero disk is no longer "not measurable".** Samples are rounded up individually, so a never-written disk yields a rate of 0.1 % instead of 0, which used to fall back to the full raw size.
+
+Tests: 176 checks, twelve new ones on the space check — rate and standard error on a known zero/random mix, the all-zero disk, the refusal without a terminal, `--force-space`, and the TRIM hint with and without LUKS.
+
 ## v3.0.5 - 2026-09-04
 
 The status line was written in the language of the running job, not of the reader.

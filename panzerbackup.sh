@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-VERSION="3.0.5"
+VERSION="3.0.6"
 
 # =====[ Sane defaults for env -i + set -u ]===================================
 : "${LC_ALL:=C}"; export LC_ALL
@@ -670,8 +670,23 @@ ensure_tools() {
 }
 
 # =====================[ Platzprüfung ]========================================
+# Freier Platz, den das Backup tatsächlich nutzen kann. df meldet unter "Avail"
+# nur den Platz für normale Benutzer; ext2/3/4 hält zusätzlich standardmäßig
+# 5 % für root zurück. Das Backup schreibt als root und darf diese Reserve
+# nutzen - auf einem 1-TB-Ziel sind das rund 46 GiB, die sonst fehlen.
 get_free_bytes() {
   need_cmd df
+  local fstype free_blocks block_size
+  if [[ "$(id -u)" == "0" ]] && has_cmd stat; then
+    fstype="$(stat -f -c '%T' -- "$BACKUP_DIR" 2>/dev/null || true)"
+    if [[ "$fstype" == ext* ]]; then
+      read -r free_blocks block_size < <(stat -f -c '%f %S' -- "$BACKUP_DIR" 2>/dev/null) || true
+      if [[ "${free_blocks:-}" =~ ^[0-9]+$ && "${block_size:-}" =~ ^[0-9]+$ ]]; then
+        echo $(( free_blocks * block_size ))
+        return 0
+      fi
+    fi
+  fi
   df -PB1 "$BACKUP_DIR" | awk 'NR==2 {print $4}'
 }
 
@@ -684,16 +699,29 @@ human_bytes() {
   fi
 }
 
+# Promille als Prozent mit einer Nachkommastelle (423 -> 42,3 bzw. 42.3).
+permille_pct() {
+  local p="${1:-0}" sep="."
+  [[ "$LANG_CHOICE" == "de" ]] && sep=","
+  echo "$(( p / 10 ))${sep}$(( p % 10 ))"
+}
+
 # Misst die tatsächlich zu erwartende zstd-Kompressionsrate anhand von
-# Stichproben der Quell-Disk. Ausgabe: Rate in Promille (1000 = keine Kompression).
+# Stichproben der Quell-Disk. Ausgabe: "<Rate> <Standardfehler>", beides in
+# Promille der Rohgröße (1000 = keine Kompression).
+#
+# Ein Roh-Image einer LUKS-Disk ist ein Gemisch aus Nullen (nie beschrieben
+# oder getrimmt) und Chiffretext. Jede Stichprobe trifft praktisch entweder das
+# eine oder das andere, die Schätzung streut also wie ein Münzwurf. Viele
+# kleine Stichproben schätzen deshalb weit genauer als wenige große, und der
+# Standardfehler sagt, wie weit man der Rate trauen kann.
 sample_compression_permille() {
   local dev="${1:?}" raw="${2:?}"
-  local samples="${SPACE_SAMPLE_COUNT:-64}"
-  local chunk_mib="${SPACE_SAMPLE_CHUNK_MIB:-8}"
-  local chunk tmp step offset got comp raw_total=0 comp_total=0 i
+  local samples="${SPACE_SAMPLE_COUNT:-1024}"
+  local chunk_mib="${SPACE_SAMPLE_CHUNK_MIB:-1}"
+  local chunk step comp r n=0 sum=0 sumsq=0 i
 
   has_cmd zstd || return 1
-  has_cmd stat || return 1
   [[ -r "$dev" ]] || return 1
 
   chunk=$(( chunk_mib * 1024 * 1024 ))
@@ -701,35 +729,40 @@ sample_compression_permille() {
   (( samples * chunk > raw )) && samples=$(( raw / chunk ))
   (( samples > 0 )) || return 1
 
-  tmp="$(mktemp "${TMPDIR:-/tmp}/panzerbackup-sample.XXXXXX")" || return 1
+  # Der letzte Lesebereich endet spätestens bei raw, jede Stichprobe ist also
+  # voll; ein Lesefehler lässt die Pipeline fehlschlagen.
   step=$(( (raw - chunk) / samples ))
-
   for (( i = 0; i < samples; i++ )); do
-    offset=$(( step * i ))
-    dd if="$dev" of="$tmp" bs="$chunk" count=1 skip="$offset" \
-       iflag=skip_bytes,fullblock status=none 2>/dev/null || { rm -f -- "$tmp"; return 1; }
-    got="$(stat -c '%s' -- "$tmp" 2>/dev/null || echo 0)"
-    [[ "$got" =~ ^[0-9]+$ ]] || got=0
-    (( got > 0 )) || continue
-    comp="$(zstd -T0 -"${ZSTD_LEVEL:-6}" -q -c -- "$tmp" 2>/dev/null | wc -c || true)"
-    [[ "$comp" =~ ^[0-9]+$ ]] || { rm -f -- "$tmp"; return 1; }
-    raw_total=$(( raw_total + got ))
-    comp_total=$(( comp_total + comp ))
+    comp="$(set -o pipefail
+            dd if="$dev" bs="$chunk" count=1 skip=$(( step * i )) \
+               iflag=skip_bytes,fullblock status=none 2>/dev/null \
+            | zstd -T0 -"${ZSTD_LEVEL:-6}" -q -c 2>/dev/null | wc -c)" || return 1
+    [[ "$comp" =~ ^[0-9]+$ ]] || return 1
+    r=$(( (comp * 1000 + chunk - 1) / chunk ))
+    n=$(( n + 1 )); sum=$(( sum + r )); sumsq=$(( sumsq + r * r ))
   done
-  rm -f -- "$tmp"
 
-  (( raw_total > 0 )) || return 1
-  echo $(( (comp_total * 1000 + raw_total - 1) / raw_total ))
+  (( n > 0 )) || return 1
+  awk -v n="$n" -v s="$sum" -v q="$sumsq" 'BEGIN {
+    m = s / n
+    if (n < 2) { se = 1000 } else {
+      v = (q - s * s / n) / (n - 1); if (v < 0) v = 0
+      se = sqrt(v / n)
+    }
+    printf "%d %d\n", (m == int(m) ? m : int(m) + 1), (se == int(se) ? se : int(se) + 1)
+  }'
 }
 
-# Setzt SPACE_RAW_BYTES, SPACE_RATIO_PERMILLE, SPACE_IMAGE_BYTES, SPACE_REQUIRED_BYTES.
+# Setzt SPACE_RAW_BYTES, SPACE_RATIO_PERMILLE, SPACE_EXPECTED_BYTES,
+# SPACE_IMAGE_BYTES, SPACE_REQUIRED_BYTES.
 # $1 (optional): freier Speicher am Ziel. Passt schon die Rohgröße, entfällt das Sampling.
 compute_space_requirements() {
   need_cmd blockdev
-  local free_hint="${1:-0}" ratio est
+  local free_hint="${1:-0}" sample ratio se est spread reserve
 
   SPACE_RAW_BYTES="$(blockdev --getsize64 "$DISK")"
   SPACE_RATIO_PERMILLE=""
+  SPACE_EXPECTED_BYTES="$SPACE_RAW_BYTES"
   SPACE_IMAGE_BYTES="$SPACE_RAW_BYTES"
   msg "[*] Rohgröße der Disk: $(human_bytes "$SPACE_RAW_BYTES")" \
       "[*] Raw disk size: $(human_bytes "$SPACE_RAW_BYTES")"
@@ -742,19 +775,28 @@ compute_space_requirements() {
   if [[ "${USE_COMPRESS:-true}" == "true" && "${SPACE_ESTIMATE_MODE:-sample}" == "sample" ]]; then
     msg "[*] Ermittle voraussichtliche Kompressionsrate (Stichproben von $DISK) ..." \
         "[*] Measuring expected compression ratio (sampling $DISK) ..."
-    ratio="$(sample_compression_permille "$DISK" "$SPACE_RAW_BYTES" 2>/dev/null || true)"
+    sample="$(sample_compression_permille "$DISK" "$SPACE_RAW_BYTES" 2>/dev/null || true)"
+    read -r ratio se <<< "${sample:-}" || true
     # Nicht komprimierbare Daten (z. B. LUKS-Container) liefern knapp über 1000 ‰.
-    if [[ "$ratio" =~ ^[0-9]+$ ]] && (( ratio > 1000 )); then
+    if [[ "${ratio:-}" =~ ^[0-9]+$ ]] && (( ratio > 1000 )); then
       ratio=1000
     fi
-    if [[ "$ratio" =~ ^[0-9]+$ ]] && (( ratio > 0 && ratio <= 1000 )); then
+    if [[ "${ratio:-}" =~ ^[0-9]+$ && "${se:-}" =~ ^[0-9]+$ ]] && (( ratio > 0 && ratio <= 1000 )); then
       SPACE_RATIO_PERMILLE="$ratio"
+      # Erwartete Größe, dazu die Messunsicherheit (SPACE_SAMPLE_SIGMA
+      # Standardfehler) und eine feste Reserve für das, was die Stichproben
+      # nicht sehen: Daten, die sich während des Backups ändern, GPG-Overhead.
       est=$(( SPACE_RAW_BYTES / 1000 * ratio ))
-      est=$(( est + est * SPACE_SAFETY_PERCENT / 100 ))
+      spread=$(( SPACE_RAW_BYTES / 1000 * se * SPACE_SAMPLE_SIGMA ))
+      reserve=$(( est * SPACE_RAW_SAFETY_PERCENT / 100 ))
+      SPACE_EXPECTED_BYTES="$est"
+      est=$(( est + spread + reserve ))
       (( est > SPACE_RAW_BYTES )) && est="$SPACE_RAW_BYTES"
       SPACE_IMAGE_BYTES="$est"
-      msg "[*] Gemessene Kompressionsrate: $(( ratio / 10 ))% der Rohgröße (Sicherheitsaufschlag: ${SPACE_SAFETY_PERCENT}%)" \
-          "[*] Measured compression ratio: $(( ratio / 10 ))% of raw size (safety margin: ${SPACE_SAFETY_PERCENT}%)"
+      msg "[*] Gemessene Kompressionsrate: $(permille_pct "$ratio") % ± $(permille_pct "$se") % der Rohgröße" \
+          "[*] Measured compression ratio: $(permille_pct "$ratio") % ± $(permille_pct "$se") % of raw size"
+      msg "[*] Erwartete Backup-Größe: $(human_bytes "$SPACE_EXPECTED_BYTES") (+ ${SPACE_SAMPLE_SIGMA}× Messunsicherheit, + ${SPACE_RAW_SAFETY_PERCENT} % Reserve)" \
+          "[*] Expected backup size: $(human_bytes "$SPACE_EXPECTED_BYTES") (+ ${SPACE_SAMPLE_SIGMA}× sampling uncertainty, + ${SPACE_RAW_SAFETY_PERCENT} % reserve)"
     else
       msg "[!] Kompressionsrate nicht messbar – es wird mit der vollen Rohgröße gerechnet." \
           "[!] Compression ratio could not be measured – falling back to full raw size."
@@ -764,18 +806,76 @@ compute_space_requirements() {
   SPACE_REQUIRED_BYTES=$(( SPACE_IMAGE_BYTES + MIN_FREE_BYTES ))
 }
 
+# Verschlüsselte Bereiche auf der Quell-Disk, getrennt danach, ob sie TRIM an
+# die SSD durchreichen. Ausgabe je Zeile: "<Name> <ja|nein>".
+crypt_discard_state() {
+  has_cmd lsblk || return 1
+  local name type max
+  while read -r name type max; do
+    [[ "$type" == crypt ]] || continue
+    if [[ "$max" =~ ^[0-9]+$ ]] && (( max > 0 )); then
+      echo "$name ja"
+    else
+      echo "$name nein"
+    fi
+  done < <(lsblk -blno NAME,TYPE,DISC-MAX "$DISK" 2>/dev/null) | sort -u
+}
+
+low_space_hints() {
+  local state no_discard
+  state="$(crypt_discard_state 2>/dev/null || true)"
+  [[ -n "$state" ]] || return 0
+  no_discard="$(awk '$2 == "nein" {print $1}' <<< "$state" | paste -sd' ' -)"
+
+  if [[ -n "$no_discard" ]]; then
+    msg "    Ursache: Der LUKS-Container ($no_discard) reicht TRIM nicht an die SSD durch." \
+        "    Cause: the LUKS container ($no_discard) does not pass TRIM through to the SSD."
+    msg "    Jeder je gelöschte Block bleibt dadurch Chiffretext und wird unkomprimierbar" \
+        "    Every block ever deleted therefore stays ciphertext and is backed up"
+    msg "    mitgesichert - das Backup wächst mit jeder Datei, die je auf der Platte lag." \
+        "    uncompressed - the backup grows with every file that ever lived on the disk."
+    msg "    Abhilfe (einmalig):" "    Fix (once):"
+    msg "      1. In /etc/crypttab bei $no_discard die Optionen um ',discard' ergänzen" \
+        "      1. In /etc/crypttab append ',discard' to the options of $no_discard"
+    msg "         (z. B. 'luks' -> 'luks,discard')" "         (e.g. 'luks' -> 'luks,discard')"
+    msg "      2. sudo update-initramfs -u -k all   und neu starten" \
+        "      2. sudo update-initramfs -u -k all   and reboot"
+    msg "      3. sudo fstrim -av   - danach schrumpft das Backup auf etwa die belegten Daten." \
+        "      3. sudo fstrim -av   - afterwards the backup shrinks to roughly the used data."
+  else
+    msg "    Hinweis: Belegte Bereiche verschlüsselter Disks (LUKS) lassen sich kaum komprimieren." \
+        "    Note: used areas of encrypted disks (LUKS) barely compress at all."
+  fi
+}
+
 low_space_abort_or_warn() {
-  local de="${1:?}" en="${2:?}"
+  local de="${1:?}" en="${2:?}" free
   if [[ "${ALLOW_LOW_SPACE:-0}" == "1" ]]; then
     msg "[!] $de" "[!] $en"
     msg "[!] --force-space ist aktiv: Backup startet trotzdem und bricht ab, falls der Platz nicht reicht." \
         "[!] --force-space is active: the backup starts anyway and aborts if space runs out."
     return 0
   fi
-  msg "    Hinweis: Bei verschlüsselten Disks (LUKS) lässt sich das Roh-Image kaum komprimieren." \
-      "    Note: raw images of encrypted disks (LUKS) barely compress at all."
-  msg "    Optionen: größeres Backup-Ziel, oder Start erzwingen mit --force-space bzw. ALLOW_LOW_SPACE=1." \
-      "    Options: use a larger backup target, or force the start with --force-space / ALLOW_LOW_SPACE=1."
+  low_space_hints
+
+  # Interaktiv entscheidet der Benutzer selbst, ob er es mit der Schätzung
+  # ohne Reserve versucht - statt erst nach --force-space suchen zu müssen.
+  if [[ -t 0 ]] && have_tty; then
+    free="$(get_free_bytes 2>/dev/null || echo 0)"
+    if [[ -n "${SPACE_RATIO_PERMILLE:-}" ]]; then
+      msg "    Erwartet werden ca. $(human_bytes "$SPACE_EXPECTED_BYTES"), frei sind $(human_bytes "$free")." \
+          "    Expected are about $(human_bytes "$SPACE_EXPECTED_BYTES"), free are $(human_bytes "$free")."
+    fi
+    msg "    Läuft das Ziel voll, bricht das Backup ab; die Teildatei wird beim nächsten Lauf entfernt." \
+        "    If the target runs full, the backup aborts; the partial file is removed on the next run."
+    if ASK "    Backup trotzdem starten?" "    Start the backup anyway?"; then
+      msg "[!] Start trotz knappem Speicherplatz." "[!] Starting despite low space."
+      return 0
+    fi
+  else
+    msg "    Optionen: größeres Backup-Ziel, oder Start erzwingen mit --force-space bzw. ALLOW_LOW_SPACE=1." \
+        "    Options: use a larger backup target, or force the start with --force-space / ALLOW_LOW_SPACE=1."
+  fi
   die "$de" "$en"
 }
 
@@ -968,12 +1068,18 @@ KEEP="${KEEP:-3}"
 MIN_FREE_BYTES="${MIN_FREE_BYTES:-2147483648}"
 AUTO_DELETE_OLDEST="${AUTO_DELETE_OLDEST:-1}"
 SPACE_ESTIMATE_MODE="${SPACE_ESTIMATE_MODE:-sample}"   # sample | raw
-SPACE_SAMPLE_COUNT="${SPACE_SAMPLE_COUNT:-64}"
-SPACE_SAMPLE_CHUNK_MIB="${SPACE_SAMPLE_CHUNK_MIB:-8}"
+SPACE_SAMPLE_COUNT="${SPACE_SAMPLE_COUNT:-1024}"
+SPACE_SAMPLE_CHUNK_MIB="${SPACE_SAMPLE_CHUNK_MIB:-1}"
+SPACE_SAMPLE_SIGMA="${SPACE_SAMPLE_SIGMA:-2}"
+# Im RAW-Modus deckt der gemessene Standardfehler die Unsicherheit der
+# Schätzung ab, die feste Reserve kann daher klein bleiben. Ein ausdrücklich
+# gesetztes SPACE_SAFETY_PERCENT gilt weiterhin auch hier.
+SPACE_RAW_SAFETY_PERCENT="${SPACE_RAW_SAFETY_PERCENT:-${SPACE_SAFETY_PERCENT:-5}}"
 SPACE_SAFETY_PERCENT="${SPACE_SAFETY_PERCENT:-15}"
 ALLOW_LOW_SPACE="${ALLOW_LOW_SPACE:-0}"
 SPACE_RAW_BYTES=0
 SPACE_RATIO_PERMILLE=""
+SPACE_EXPECTED_BYTES=0
 SPACE_IMAGE_BYTES=0
 SPACE_REQUIRED_BYTES=0
 DATE="$(date +'%Y-%m-%d_%H-%M-%S')"
@@ -2034,7 +2140,9 @@ pve_dr_estimate_space() {
   PB_EST_READ=0; PB_EST_WRITE=0
 
   if [[ "${SPACE_ESTIMATE_MODE:-sample}" == "sample" && -r "${PB_ROOT_DEV:-}" ]] && (( PB_ROOT_SIZE > 0 )); then
-    r_permille="$(sample_compression_permille "$PB_ROOT_DEV" "$PB_ROOT_SIZE" 2>/dev/null || true)"
+    read -r r_permille _ <<< "$(sample_compression_permille "$PB_ROOT_DEV" "$PB_ROOT_SIZE" 2>/dev/null || true)" || true
+    r_permille="${r_permille:-0}"
+    (( r_permille > 1000 )) 2>/dev/null && r_permille=1000
   fi
   if [[ "$r_permille" =~ ^[0-9]+$ ]] && (( r_permille > 0 && r_permille <= 1000 )); then
     PB_EST_RATIO="$r_permille"
@@ -4389,7 +4497,7 @@ do_backup_background() {
 #!/usr/bin/env bash
 set -euo pipefail
 
-VERSION="3.0.5"
+VERSION="3.0.6"
 set -E
 trap 'rc=$?; set_status "$(status_msg "FEHLER: Backup abgebrochen (RC=$rc)" "ERROR: Backup aborted (RC=$rc)")"; echo "ERROR (Backup Worker) line $LINENO: $BASH_COMMAND (RC=$rc)"; exit $rc' ERR
 
@@ -5432,9 +5540,11 @@ Environment:
   MIN_FREE_BYTES=2147483648
   AUTO_DELETE_OLDEST=1
   SPACE_ESTIMATE_MODE=sample     # sample = Kompression messen, raw = Rohgröße verlangen
-  SPACE_SAMPLE_COUNT=64          # Anzahl Stichproben
-  SPACE_SAMPLE_CHUNK_MIB=8       # Größe je Stichprobe in MiB
-  SPACE_SAFETY_PERCENT=15        # Sicherheitsaufschlag auf die Schätzung
+  SPACE_SAMPLE_COUNT=1024        # Anzahl Stichproben
+  SPACE_SAMPLE_CHUNK_MIB=1       # Größe je Stichprobe in MiB
+  SPACE_SAMPLE_SIGMA=2           # RAW: Aufschlag in Standardfehlern der Messung
+  SPACE_RAW_SAFETY_PERCENT=5     # RAW: feste Reserve auf die Schätzung
+  SPACE_SAFETY_PERCENT=15        # PVE-DR: Sicherheitsaufschlag auf die Schätzung
   ALLOW_LOW_SPACE=0              # 1 = Backup trotz zu wenig Platz starten
   LIVE_LOG_LINES=20
   LOG_VIEW_LINES_DEFAULT=100
@@ -5478,9 +5588,11 @@ Environment:
   MIN_FREE_BYTES=2147483648
   AUTO_DELETE_OLDEST=1
   SPACE_ESTIMATE_MODE=sample     # sample = measure compression, raw = require raw size
-  SPACE_SAMPLE_COUNT=64          # number of samples
-  SPACE_SAMPLE_CHUNK_MIB=8       # size per sample in MiB
-  SPACE_SAFETY_PERCENT=15        # safety margin on top of the estimate
+  SPACE_SAMPLE_COUNT=1024        # number of samples
+  SPACE_SAMPLE_CHUNK_MIB=1       # size per sample in MiB
+  SPACE_SAMPLE_SIGMA=2           # RAW: margin in standard errors of the measurement
+  SPACE_RAW_SAFETY_PERCENT=5     # RAW: fixed reserve on top of the estimate
+  SPACE_SAFETY_PERCENT=15        # PVE-DR: safety margin on top of the estimate
   ALLOW_LOW_SPACE=0              # 1 = start backup despite insufficient space
   LIVE_LOG_LINES=20
   LOG_VIEW_LINES_DEFAULT=100
