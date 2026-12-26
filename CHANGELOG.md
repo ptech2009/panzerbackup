@@ -2,6 +2,17 @@
 
 All notable changes to this project are documented here.
 
+## v3.0.8 - 2026-12-26
+
+On Linux Mint, Panzerbackup could appear to freeze after language selection while Linux recovered the filesystem on a USB drive.
+
+- Show the device and mount point immediately, then report the elapsed time every ten seconds. Display mount errors and stop after a failed attempt.
+- Acknowledge Ctrl+C and wait for the mount process to finish. A cancelled start stays cancelled even if the kernel finishes mounting the drive successfully.
+- Handle empty mount points and paths with spaces. Verify that the selected device is mounted read-write before using an automatically detected backup directory.
+- Recognize an installed Linux Mint system even when it has an empty `/cdrom` directory.
+
+The new startup tests cover slow mounts, repeated interrupts, read-only drives and occupied mount points.
+
 ## v3.0.7 - 2026-12-26
 
 **Check existing PVE-DR backups.** Earlier versions could write an unencrypted `.pzb` even when GPG was selected. Treat those files as sensitive and create a fresh encrypted backup. Updating the script does not encrypt existing files.

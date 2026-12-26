@@ -45,6 +45,86 @@ assert_grep "gpg nutzt eine Datei für die Passphrase" \
 fi
 
 # ==============================================================================
+if want startup; then
+echo; echo "== Start und Einhängen der Backup-Platte =="
+ST="$WORK/startup"
+mkdir -p "$ST/cdrom" "$ST/ext4" "$ST/Backup Disk"
+# Kein Zugriff auf echte Geräte oder /mnt. Ein leeres /cdrom wie auf Mint
+# und ein schreibbares Verzeichnis namens ext4 machen Feldverschiebungen sichtbar.
+sed -e 's@/mnt/\$safe_lab@$ST/$safe_lab@g' -e 's@/cdrom@$ST/cdrom@g' \
+    -e 's@/usr/lib/live/config/0000-root@$ST/live-config@g' "$SCRIPT" > "$ST/pb.sh"
+cat > "$ST/start.sh" <<'EOF'
+set -euo pipefail
+cd "$ST"
+export RUN_DIR="$ST/run" BACKUP_DIR_OVERRIDE="" BACKUP_LABEL=PANZERBACKUP
+export DISK_OVERRIDE=/dev/testdisk LANG_CHOICE=de
+lsblk() {
+  local mp=""
+  [[ "$mode" == mounted || "$mode" == readonly ]] && mp="$ST/Backup\\x20Disk"
+  printf '/dev/test1 Panzerbackup %s ext4\n' "$mp"
+}
+findmnt() {
+  case "$*" in
+    '-no FSTYPE /') echo ext4 ;;
+    '-no SOURCE /') echo /dev/testroot ;;
+    "-rn --mountpoint $ST/cdrom") [[ "$mode" == live ]] ;;
+    "-rn --mountpoint $ST/Panzerbackup") [[ "$mode" == occupied ]] ;;
+    "-rn --source /dev/test1 --mountpoint $ST/Backup Disk -O rw") [[ "$mode" == mounted ]] ;;
+    "-rn --source /dev/test1 --mountpoint $ST/Panzerbackup -O rw") [[ -f "$ST/mounted" ]] ;;
+    *) return 1 ;;
+  esac
+}
+mount() {
+  echo "$*" >> "$ST/calls"
+  case "$mode" in
+    interrupt) kill -INT "$$"; exec sleep 4 ;;
+    delayed)
+      # Der Kernel kann den Mount trotz Abbruch noch zu Ende führen.
+      trap '' TERM
+      kill -INT "$$"
+      sleep 0.8
+      kill -INT "$$"
+      touch "$ST/mounted" ;;
+    failure) echo 'mount: test error' >&2; return 32 ;;
+    missing) return 0 ;;
+    *) touch "$ST/mounted" ;;
+  esac
+}
+source "$ST/pb.sh" help
+EOF
+test_startup() {
+  rm -f "$ST/mounted"
+  : > "$ST/calls"
+  env ST="$ST" mode="$1" bash "$ST/start.sh" </dev/null 2>&1
+}
+out="$(test_startup normal)"; rc=$?
+assert_eq   "Einhängen erfolgreich" "$rc" 0
+assert_grep "Einhängen wird angezeigt" "$out" 'Hänge /dev/test1'
+assert_grep "leerer Mountpunkt bleibt erhalten" "$out" "Backup-Ziel: $ST/Panzerbackup"
+assert_grep "leeres /cdrom ist kein Live-System" "$out" 'Live-System: nein'
+assert_grep "eingehängtes Live-Medium wird erkannt" "$(test_startup live)" 'Live-System: ja'
+out="$(test_startup mounted)"
+assert_grep "vorhandener Mountpunkt mit Leerzeichen" "$out" "Backup-Ziel: $ST/Backup Disk"
+assert_nok  "bereits eingehängtes Ziel bleibt unverändert" test -s "$ST/calls"
+assert_nok  "schreibgeschütztes Ziel wird abgelehnt" test_startup readonly
+assert_nok  "kein zweiter Mount für ein schreibgeschütztes Ziel" test -s "$ST/calls"
+assert_nok  "belegter Mountpunkt wird abgelehnt" test_startup occupied
+assert_nok  "fremder Mount bleibt unverändert" test -s "$ST/calls"
+out="$(test_startup failure)"; rc=$?
+assert_eq   "Mount-Fehler stoppt den Start" "$rc" 1
+assert_grep "Fehler von mount bleibt sichtbar" "$out" 'mount: test error'
+assert_eq   "kein zweiter Mount-Versuch" "$(wc -l < "$ST/calls")" 1
+assert_nok  "kein Backup im leeren Verzeichnis nach scheinbarem Mount-Erfolg" test_startup missing
+out="$(test_startup interrupt)"; rc=$?
+assert_eq   "Strg+C stoppt den Start" "$rc" 130
+assert_grep "Abbruch wird bestätigt" "$out" 'Abbruch angefordert'
+assert_eq   "kein erneutes Einhängen nach Strg+C" "$(wc -l < "$ST/calls")" 1
+out="$(test_startup delayed)"; rc=$?
+assert_eq   "mehrfaches Strg+C trotz spätem Mount-Erfolg" "$rc" 130
+assert_ok   "verzögert beendeter Mount wird abgewartet" test -f "$ST/mounted"
+fi
+
+# ==============================================================================
 if want container; then
 echo; echo "== .pzb-Container =="
 IN="$WORK/in"; OUT="$WORK/out"; mkdir -p "$IN" "$OUT"
@@ -476,7 +556,7 @@ ensure_tools "$@"
 EOF
 run_tools() { # $1=marker  Rest: Kommandos
   local marker="$1"; shift
-  ( export TOOLS_SH="$WORK/tools.sh" TB="$TB" APT_MARKER="$marker" PATH="$TB"
+  ( export TB TOOLS_SH="$WORK/tools.sh" APT_MARKER="$marker" PATH="$TB"
     "${BASH:-/bin/bash}" "$WORK/toolsrun.sh" "$@" )
 }
 
@@ -630,7 +710,7 @@ assert_grep "unter 2 GiB Budget -> Befund"           "$out" 'Zu wenig freier Pla
 assert_eq   "unter 2 GiB Budget -> Rückgabe 1"       "$(cow_field "$out" RC)" "1"
 
 # Die Ausrichtung selbst.
-al() { ( source "$WORK/cow.sh" 2>/dev/null; PB_MIB=$((1024*1024)); pb_align_mib "$1" ); }
+al() { ( source "$WORK/cow.sh" 2>/dev/null; PB_MIB=$((1024*1024)) pb_align_mib "$1" ); }
 assert_eq  "10307921510 -> volle MiB"  "$(al 10307921510)" "10307502080"
 assert_eq  "exaktes MiB bleibt"        "$(al 1048576)"     "1048576"
 assert_eq  "unter 1 MiB wird 1 MiB"    "$(al 4096)"        "1048576"
@@ -643,15 +723,15 @@ echo; echo "== Status in beiden Sprachen =="
 extract_section "$SCRIPT" 'status_msg() {' '}'           > "$WORK/st.sh"
 extract_section "$SCRIPT" 'localize_status_text() {' '}' >> "$WORK/st.sh"
 st() { # $1=Sprache  $2=Rohzeile
-  ( LANG_CHOICE="$1"; source "$WORK/st.sh"; localize_status_text "$2" )
+  ( source "$WORK/st.sh"; LANG_CHOICE="$1" localize_status_text "$2" )
 }
 
 both="$( ( source "$WORK/st.sh"; status_msg "BACKUP: Schreibe Sicherungsdatei..." "BACKUP: Writing backup file..." ) )"
 assert_grep "status_msg legt beide Sprachen ab" "$(printf '%s' "$both" | tr '\t' '|')" \
   'BACKUP: Schreibe Sicherungsdatei\.\.\.\|BACKUP: Writing backup file'
 assert_eq "die Sprache des Laufs spielt keine Rolle" \
-  "$( ( LANG_CHOICE=en; source "$WORK/st.sh"; status_msg "de-Text" "en-Text" ) )" \
-  "$( ( LANG_CHOICE=de; source "$WORK/st.sh"; status_msg "de-Text" "en-Text" ) )"
+  "$( ( source "$WORK/st.sh"; LANG_CHOICE=en status_msg "de-Text" "en-Text" ) )" \
+  "$( ( source "$WORK/st.sh"; LANG_CHOICE=de status_msg "de-Text" "en-Text" ) )"
 
 assert_eq "deutsches Menü zeigt Deutsch" "$(st de "$both")" "BACKUP: Schreibe Sicherungsdatei..."
 assert_eq "englisches Menü zeigt Englisch" "$(st en "$both")" "BACKUP: Writing backup file..."

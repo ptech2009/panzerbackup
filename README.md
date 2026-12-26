@@ -14,9 +14,9 @@ Systemdisk defekt  →  neue Disk  →  Live-USB booten  →  Backup wiederherst
                    →  Datei wählen  →  Zieldisk wählen  →  Proxmox bootet wieder
 ```
 
-> **Version 3.0.7 · Hinweis zu früheren PVE-DR-Sicherungen**
+> **Version 3.0.8 · Hinweis zu PVE-DR-Sicherungen vor Version 3.0.7**
 >
-> Ältere Versionen konnten trotz gewählter GPG-Verschlüsselung eine
+> Versionen vor 3.0.7 konnten trotz gewählter GPG-Verschlüsselung eine
 > unverschlüsselte `.pzb` schreiben. Behandle betroffene Dateien als
 > vertraulich. Erstelle und prüfe eine neue verschlüsselte Sicherung.
 > Das Update ändert bestehende Dateien nicht.
@@ -107,6 +107,12 @@ sudo chmod 700 /root/bin/panzerbackup.sh
 
 Die Backup-Platte braucht ein Dateisystem-Label, das `PANZERBACKUP` enthält.
 Panzerbackup findet und mountet sie dann selbst.
+
+Beim Einhängen kann Linux einige Minuten brauchen, um das Dateisystem
+wiederherzustellen. Panzerbackup zeigt alle zehn Sekunden die Wartezeit an.
+Mit **Strg+C** brichst du den Start ab. Lass die Platte angeschlossen,
+bis der Einhängevorgang beendet ist. Falls Linux sie dabei noch eingehängt
+hat, wirf sie vor dem Abziehen aus.
 
 **Voraussetzungen:** `bash`, `dd`, `zstd`, `sha256sum`, `sfdisk`, `lvm2`;
 für Verschlüsselung `gnupg`. Auf einem Live-System für den Restore fehlt davon
@@ -270,7 +276,8 @@ echter Restore-Test.
 ## Tests
 
 ```bash
-./tests/run-tests.sh              # 95 Tests, ohne root, ohne echte Datenträger
+./tests/run-tests.sh              # ohne root, ohne echte Datenträger
+./tests/run-tests.sh startup      # Start, Einhängen und Abbruch mit Strg+C
 ./tests/run-tests.sh container    # einzelne Gruppe
 sudo ./tests/requires-root/lvm-thin.sh   # echte LVM-/Thin-Pool-Tests auf Loop-Geräten
 ```

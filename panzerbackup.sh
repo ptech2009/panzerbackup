@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-VERSION="3.0.7"
+VERSION="3.0.8"
 
 # =====[ Sane defaults for env -i + set -u ]===================================
 : "${LC_ALL:=C}"; export LC_ALL
@@ -295,7 +295,10 @@ detect_live_environment() {
   src="$(findmnt -no SOURCE / 2>/dev/null || true)"
   [[ "$fstype" =~ ^(overlay|squashfs|aufs)$ ]] && return 0
   [[ "$src" =~ (^overlay$|^/dev/loop|casper|live) ]] && return 0
-  [[ -d /run/live/medium || -d /cdrom || -f /usr/lib/live/config/0000-root ]] && return 0
+  # Auch installiertes Mint hat ein leeres /cdrom.
+  [[ -f /usr/lib/live/config/0000-root ]] && return 0
+  findmnt -rn --mountpoint /run/live/medium >/dev/null 2>&1 && return 0
+  findmnt -rn --mountpoint /cdrom >/dev/null 2>&1 && return 0
   return 1
 }
 
@@ -444,22 +447,63 @@ select_target_disk() {
 
 # =====================[ Backup-Ziel ]=========================================
 SELECT_BACKUP=""
+mount_backup_target() {
+  local dev="$1" target="$2" pid rc=0 cancelled=0 sent=0 start=$SECONDS elapsed next=10
+  msg "[*] Hänge $dev unter $target ein. Die Wiederherstellung des Dateisystems kann einige Minuten dauern." \
+      "[*] Mounting $dev at $target. Filesystem recovery may take a few minutes." >&2
+  # Im Vordergrund würde Bash Strg+C erst nach Rückkehr von mount behandeln.
+  # Ein laufender Kernel-Zugriff kann auch nach dem Abbruch noch Zeit benötigen.
+  mount -- "$dev" "$target" >&2 &
+  pid=$!
+  trap 'cancelled=130' INT
+  trap 'cancelled=143' TERM
+  trap 'cancelled=129' HUP
+  while kill -0 "$pid" 2>/dev/null; do
+    sleep 0.5 || true
+    if (( cancelled && !sent )); then
+      msg "\n[!] Abbruch angefordert. Bitte die Platte angeschlossen lassen, bis mount beendet ist." \
+          "\n[!] Cancellation requested. Keep the drive connected until mount exits." >&2
+      kill -TERM "$pid" 2>/dev/null || true
+      sent=1
+    fi
+    elapsed=$(( SECONDS - start ))
+    if (( elapsed >= next )); then
+      msg "[*] Warte seit ${elapsed} s auf $dev. Bitte die Platte angeschlossen lassen." \
+          "[*] Waiting for $dev for ${elapsed} s. Keep the drive connected." >&2
+      next=$(( elapsed + 10 ))
+    fi
+  done
+  wait "$pid" || rc=$?
+  trap - INT TERM HUP
+  (( cancelled == 0 )) || exit "$cancelled"
+  return "$rc"
+}
+
+backup_target_writable() {
+  [[ -d "$2" && -w "$2" ]] && findmnt -rn --source "$1" --mountpoint "$2" -O rw >/dev/null
+}
+
 detect_backup_dir() {
   local label="${1:?}"
-  need_cmd lsblk
+  need_cmd lsblk; need_cmd findmnt
   local query="${label^^}"
+  local -a CANDS=()
 
+  # lsblk -r trennt mit genau einem Leerzeichen. Leere Mountpunkte müssen
+  # auch beim anschließenden read erhalten bleiben (z.B. "Panzerbackup  ext4").
   mapfile -t CANDS < <(
     lsblk -rpn -o NAME,LABEL,MOUNTPOINT,FSTYPE \
-    | awk -v Q="$query" 'toupper($2) ~ Q {printf "%s\t%s\t%s\t%s\n",$1,$2,$3,$4}'
+    | awk -F '[ ]' -v Q="$query" 'index(toupper($2), Q) {printf "%s\t%s\t%s\t%s\n",$1,$2,($3=="" ? "-" : $3),$4}'
   )
-  (( ${#CANDS[@]} )) || return 1
+  (( ${#CANDS[@]} )) || die "Backup-Platte mit Label $label nicht gefunden." "Backup drive with label $label not found."
 
   local line dev lab mp fs
   for line in "${CANDS[@]}"; do
     IFS=$'\t' read -r dev lab mp fs <<<"$line"
-    if [[ -n "$mp" && -w "$mp" ]]; then
-      echo "$mp"
+    [[ "$mp" == /* ]] || continue
+    printf -v mp '%b' "$mp"
+    if backup_target_writable "$dev" "$mp"; then
+      BACKUP_DIR="$mp"
       return 0
     fi
   done
@@ -483,13 +527,17 @@ detect_backup_dir() {
   fi
 
   IFS=$'\t' read -r dev lab mp fs <<<"${CANDS[$((pick-1))]}"
+  [[ "$mp" == - ]] || die "Backup-Ziel $dev ist nicht schreibbar." "Backup target $dev is not writable."
   local safe_lab="${lab//[^[:alnum:]\-_]/_}"; [[ -n "$safe_lab" ]] || safe_lab="panzerbackup"
   local target="/mnt/$safe_lab"
+  if findmnt -rn --mountpoint "$target" >/dev/null; then
+    die "$target ist bereits belegt." "$target is already in use."
+  fi
   mkdir -p "$target"
-
-  if mount "$dev" "$target" 2>/dev/null; then echo "$target"; return 0; fi
-  if [[ -n "$fs" ]] && mount -t "$fs" "$dev" "$target" 2>/dev/null; then echo "$target"; return 0; fi
-  return 1
+  mount_backup_target "$dev" "$target" || die "Einhängen von $dev fehlgeschlagen." "Could not mount $dev."
+  backup_target_writable "$dev" "$target" || die "$dev ist unter $target nicht schreibbar eingehängt." \
+                                                "$dev is not mounted read-write at $target."
+  BACKUP_DIR="$target"
 }
 
 # =====================[ Backup-Name ]=========================================
@@ -1071,7 +1119,10 @@ fi
 
 RUNNING_SYSTEM_DISK="${LIVE_ROOT_DISK:-${DISK:-}}"
 
-BACKUP_DIR="${BACKUP_DIR_OVERRIDE:-$(detect_backup_dir "$BACKUP_LABEL" || true)}"
+BACKUP_DIR="${BACKUP_DIR_OVERRIDE:-}"
+if [[ -z "$BACKUP_DIR" ]]; then
+  detect_backup_dir "$BACKUP_LABEL"
+fi
 [[ -d "${BACKUP_DIR:-}" && -w "${BACKUP_DIR:-}" ]] || die "Backup-Platte mit Label $BACKUP_LABEL nicht gefunden/ nicht schreibbar" "Backup drive with label $BACKUP_LABEL not found / not writable"
 
 BACKUP_DISK="$(get_mount_backing_disk "$BACKUP_DIR" 2>/dev/null || true)"
@@ -4557,7 +4608,7 @@ do_backup_background() {
 #!/usr/bin/env bash
 set -euo pipefail
 
-VERSION="3.0.7"
+VERSION="3.0.8"
 set -E
 trap 'rc=$?; set_status "$(status_msg "FEHLER: Backup abgebrochen (RC=$rc)" "ERROR: Backup aborted (RC=$rc)")"; echo "ERROR (Backup Worker) line $LINENO: $BASH_COMMAND (RC=$rc)"; exit $rc' ERR
 
