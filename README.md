@@ -14,13 +14,19 @@ Systemdisk defekt  →  neue Disk  →  Live-USB booten  →  Backup wiederherst
                    →  Datei wählen  →  Zieldisk wählen  →  Proxmox bootet wieder
 ```
 
-> **Version 3.0.0 — stabiles Release.**
-> Kern-Engine und LVM-Mechanik sind durch 95 automatisierte Tests plus echte
-> LVM-/Thin-Pool-Tests auf Loop-Geräten abgesichert (u. a. der Nachweis, dass
-> der Sparse-Restore einen Thin-Pool nicht vollständig belegt: 6 % statt 56 %).
-> Wie bei jedem Disaster-Recovery-Werkzeug gilt: validiere den vollständigen
-> Restore einmal in deiner Umgebung, bevor du dich darauf verlässt — die
-> Anleitung dazu steht in [docs/DISASTER-RECOVERY-TEST.md](docs/DISASTER-RECOVERY-TEST.md).
+> **Version 3.0.7 · Hinweis zu früheren PVE-DR-Sicherungen**
+>
+> Ältere Versionen konnten trotz gewählter GPG-Verschlüsselung eine
+> unverschlüsselte `.pzb` schreiben. Behandle betroffene Dateien als
+> vertraulich. Erstelle und prüfe eine neue verschlüsselte Sicherung.
+> Das Update ändert bestehende Dateien nicht.
+>
+> Bei `od -An -tx1 -N4 -- "/Pfad/zur/Sicherung.pzb"` zeigt `28 b5 2f fd`
+> einen direkten zstd-Datenstrom ohne äußere GPG-Verschlüsselung an.
+> Andere Anfangsbytes allein belegen keine erfolgreiche Verschlüsselung.
+
+Teste den vollständigen Restore auf separater Hardware. Die Anleitung steht in
+[docs/DISASTER-RECOVERY-TEST.md](docs/DISASTER-RECOVERY-TEST.md).
 
 ---
 
@@ -143,6 +149,7 @@ panzerbackup.sh backup --mode pve-dr                   # sichern
 panzerbackup.sh backup --mode pve-dr --dry-run         # nur prüfen, ändert nichts
 panzerbackup.sh backup --mode raw --encrypt --passfile /root/.pb-pass
 panzerbackup.sh verify                                 # letzte Sicherung prüfen
+panzerbackup.sh verify --passfile /root/.pb-pass       # mit Passphrase aus Datei
 panzerbackup.sh restore --dry-run                      # Plan zeigen, nichts schreiben
 panzerbackup.sh restore --target /dev/sdX --passfile …
 panzerbackup.sh status | log | stop | diag
@@ -189,6 +196,20 @@ Thin-Pool-Belegung und -Metadaten, freier Platz in der Volume-Group für die
 Momentaufnahme und Platz auf dem Backup-Ziel.
 
 ---
+
+## Schutz beim Aufräumen und Wiederherstellen
+
+Für einen Restore wählst du eine inaktive Zieldisk im Menü oder mit `--target`.
+Hänge vorher alle Partitionen des Ziels aus und deaktiviere dessen aktive
+Gerätezuordnungen. Prüfe genau, welche Disk überschrieben werden soll.
+Bei PVE-DR liest Panzerbackup vor dem ersten Schreibzugriff den vollständigen
+Datenstrom und prüft Prüfsummen, Volume-Namen und Größen. Plane dafür einen
+zusätzlichen Lesedurchlauf ein.
+
+Die automatische RAW-Platzbereinigung schützt `LATEST_OK` und löscht nur
+ältere Images derselben Serie. Zeigt der Link auf eine andere Serie, musst
+du bei Bedarf selbst Platz schaffen. Die Bereinigung unvollständiger Dateien
+berücksichtigt nur passende `.part`-Dateien, die älter als 24 Stunden sind.
 
 ## Verschlüsselung
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-VERSION="3.0.6"
+VERSION="3.0.7"
 
 # =====[ Sane defaults for env -i + set -u ]===================================
 : "${LC_ALL:=C}"; export LC_ALL
@@ -14,10 +14,9 @@ if [[ -t 1 ]]; then
   R=$'\e[31m'
   G=$'\e[32m'
   Y=$'\e[33m'
-  B=$'\e[34m'
   NC=$'\e[0m'
 else
-  R=""; G=""; Y=""; B=""; NC=""
+  R=""; G=""; Y=""; NC=""
 fi
 
 # =====================[ Language Selection / Sprachwahl ]=====================
@@ -302,28 +301,11 @@ detect_live_environment() {
 
 get_mount_backing_disk() {
   local mp="${1:?}"
-  local src cur typ pk
-  src="$(findmnt -no SOURCE --target "$mp" 2>/dev/null || true)"
-  [[ -n "$src" ]] || return 1
-
-  if [[ "$src" =~ ^/dev/ && -b "$src" ]]; then
-    cur="$src"
-  elif [[ -e "/dev/mapper/$src" ]]; then
-    cur="/dev/mapper/$src"
-  elif [[ -e "/dev/$src" ]]; then
-    cur="/dev/$src"
-  else
-    return 1
-  fi
-
-  for _ in {1..16}; do
-    typ="$(lsblk -rno TYPE "$cur" 2>/dev/null || true)"
-    [[ "$typ" == "disk" ]] && { echo "$cur"; return 0; }
-    pk="$(lsblk -rno PKNAME "$cur" 2>/dev/null || true)"
-    [[ -n "$pk" ]] || break
-    cur="/dev/$pk"
-  done
-  return 1
+  local src
+  src="$(findmnt -no SOURCE --target "$mp" 2>/dev/null)" || return 1
+  src="${src%%\[*}"
+  [[ -b "$src" ]] || return 1
+  lsblk -srpno NAME,TYPE "$src" | awk '$2=="disk" && !seen[$1]++ {print $1}'
 }
 
 # =====================[ Systemdisk-Erkennung ]================================
@@ -389,6 +371,19 @@ disk_is_protected() {
     [[ "$disk" == "$item" ]] && return 0
   done
   return 1
+}
+
+# Both CLI and menu targets must be whole, offline disks. Resolve aliases first.
+validate_restore_target() {
+  local disk tree
+  disk="$(readlink -e -- "$1")" || return 1
+  [[ -b "$disk" && "$(lsblk -dnro TYPE "$disk")" == disk ]] || return 1
+  disk_is_protected "$disk" && return 1
+  tree="$(lsblk -rnpo NAME,TYPE,MOUNTPOINTS "$disk")" || return 1
+  # Reject mounts, swap, active mappings and ambiguous device trees.
+  awk 'NF != 2 || ($2 != "disk" && $2 != "part") {exit 1}
+       END {if (!NR) exit 1}' <<< "$tree" || return 1
+  printf '%s\n' "$disk"
 }
 
 select_target_disk() {
@@ -890,7 +885,11 @@ list_existing_backups_oldest_first() {
 cleanup_stale_partial_files() {
   msg "[*] Prüfe auf alte unvollständige Backup-Dateien (*.part) ..." \
       "[*] Checking for stale partial backup files (*.part) ..."
-  find "$BACKUP_DIR" -maxdepth 1 -type f \( -name "*.part" -o -name "*.sha256.part" \) -print 2>/dev/null | while read -r f; do
+  local base series="${IMG_PREFIX%_"$DATE"}_"
+  [[ "$series" == panzer_?*_ ]] || return 1
+  find "$BACKUP_DIR" -maxdepth 1 -type f -name 'panzer_*.part' -mmin +1440 -print0 2>/dev/null | while IFS= read -r -d '' f; do
+    base="${f##*/}"
+    [[ "$base" == "$series"* && "${base#"$series"}" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{2}-[0-9]{2}-[0-9]{2}\.(pzb|img(\.zst)?(\.gpg)?)(\.sha256)?\.part$ ]] || continue
     [[ -n "$f" ]] || continue
     msg "  - Entferne unvollständige Datei: $(basename "$f")" \
         "  - Removing incomplete file: $(basename "$f")"
@@ -900,10 +899,11 @@ cleanup_stale_partial_files() {
   # Ein abgebrochener Lauf hinterlässt seine Partitionstabelle und ggf. die
   # Prüfsummendatei, weil beide vor dem Abbild geschrieben werden. Ohne das
   # zugehörige Abbild sind sie wertlos und sammeln sich über Jahre an.
-  local meta base ext found
+  local meta ext found
   for meta in "$BACKUP_DIR"/panzer_*.sfdisk "$BACKUP_DIR"/panzer_*.img*.sha256; do
     [[ -f "$meta" ]] || continue
     base="$(basename "$meta")"
+    [[ "$base" == "$series"* && "${base#"$series"}" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{2}-[0-9]{2}-[0-9]{2}\.(sfdisk|img(\.zst)?(\.gpg)?\.sha256)$ ]] || continue
     base="${base%.sfdisk}"; base="${base%.img*}"
     # Nur die tatsächlichen Abbildendungen zählen. Ein Muster wie ".img*"
     # würde auch die verwaiste Prüfsummendatei selbst treffen und sie damit
@@ -994,7 +994,20 @@ cleanup_oldest_backups_until_enough_space() {
 
   local old old_bytes free_now bytes_needed estimated index=0
   local -a DELETE_BATCH=()
-  mapfile -t OLD_BACKUPS < <(list_existing_backups_oldest_first)
+  # Only discard older images of this system. Keep the newest image and
+  # everything since the last confirmed success, even on a shared disk.
+  local prefix="${IMG_PREFIX%_"$DATE"}" latest_ok
+  latest_ok="$(readlink -f "$BACKUP_DIR/LATEST_OK" 2>/dev/null || true)"
+  OLD_BACKUPS=()
+  local image_suffix='^[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{2}-[0-9]{2}-[0-9]{2}\.img(\.zst)?(\.gpg)?$'
+  if [[ -f "$latest_ok" && "$latest_ok" == "$BACKUP_DIR/${prefix}_"* &&
+        "${latest_ok#"$BACKUP_DIR/${prefix}_"}" =~ $image_suffix ]]; then
+    while IFS= read -r old; do
+      [[ "$old" == "$BACKUP_DIR/${prefix}_"* ]] || continue
+      [[ "${old#"$BACKUP_DIR/${prefix}_"}" =~ $image_suffix ]] || continue
+      [[ "$old" -ot "$latest_ok" && ! "$old" -ef "$latest_ok" ]] && OLD_BACKUPS+=("$old")
+    done < <(list_existing_backups_oldest_first)
+  fi
   if (( ${#OLD_BACKUPS[@]} == 0 )); then
     low_space_abort_or_warn "Kein altes Backup zum Löschen vorhanden, aber zu wenig Speicherplatz." \
         "No old backup available for deletion, but there is not enough free space."
@@ -1062,7 +1075,7 @@ BACKUP_DIR="${BACKUP_DIR_OVERRIDE:-$(detect_backup_dir "$BACKUP_LABEL" || true)}
 [[ -d "${BACKUP_DIR:-}" && -w "${BACKUP_DIR:-}" ]] || die "Backup-Platte mit Label $BACKUP_LABEL nicht gefunden/ nicht schreibbar" "Backup drive with label $BACKUP_LABEL not found / not writable"
 
 BACKUP_DISK="$(get_mount_backing_disk "$BACKUP_DIR" 2>/dev/null || true)"
-PROTECTED_DISKS="${BACKUP_DISK:-} ${LIVE_ROOT_DISK:-} ${SCRIPT_SOURCE_DISK:-}"
+PROTECTED_DISKS="${RUNNING_SYSTEM_DISK:-} ${BACKUP_DISK:-} ${LIVE_ROOT_DISK:-} ${SCRIPT_SOURCE_DISK:-}"
 
 KEEP="${KEEP:-3}"
 MIN_FREE_BYTES="${MIN_FREE_BYTES:-2147483648}"
@@ -1137,14 +1150,26 @@ PVE_DR_SPARSE_BS="${PVE_DR_SPARSE_BS:-1M}"
 PVE_DR_MAX_PART_BYTES="${PVE_DR_MAX_PART_BYTES:-8589934592}"
 PVE_DR_REBUILD_INITRAMFS="${PVE_DR_REBUILD_INITRAMFS:-auto}"
 KEEP_PVE_DR="${KEEP_PVE_DR:-${KEEP:-3}}"
+[[ "$KEEP" =~ ^[1-9][0-9]{0,8}$ && "$KEEP_PVE_DR" =~ ^[1-9][0-9]{0,8}$ ]] ||
+  die "Aufbewahrung muss positiv sein." "Retention must be positive."
 RESTORE_CANDIDATE_OVERRIDE=""
 
-POST_ACTION="none"
+# The PVE worker re-executes this file with a clean environment.
+if [[ ${PB_INTERNAL:-0} == 1 && ${1:-} == __pve-dr-worker ]]; then
+  case "${ENCRYPT_MODE:-}" in
+    off) ;;
+    gpg) [[ -s "$PASSPHRASE_FILE" ]] || die "Passphrase fehlt." "Missing passphrase." ;;
+    *) die "Ungültiger Verschlüsselungsmodus." "Invalid encryption mode." ;;
+  esac
+  POST_ACTION="${POST_ACTION:-none}"
+else
+  POST_ACTION="none"
+  ENCRYPT_MODE="off"
+fi
 POST_ACTION_PRESET=""
 TARGET_DISK=""
 RESTORE_DRY_RUN=""
 SELECT_DISK=""
-ENCRYPT_MODE="off"
 ENCRYPT_PASSPHRASE=""
 
 USE_COMPRESS=""
@@ -1245,8 +1270,8 @@ parse_restore_flags() {
       --post) POST_ACTION="${2:-none}"; POST_ACTION_PRESET="1"; shift 2 ;;
       --passfile) ENCRYPT_PASSPHRASE="$(<"$2")"; shift 2 ;;
       --select-backup) SELECT_BACKUP="true"; shift ;;
-      --disk) DISK="$2"; shift 2 ;;
-      *) break ;;
+      --disk) TARGET_DISK="${2:?}"; shift 2 ;;
+      *) die "Unbekannte Restore-Option: $1" "Unknown restore option: $1" ;;
     esac
   done
   printf '%s\0' "$@"
@@ -2747,6 +2772,7 @@ pve_dr_backup_start() {
   clear_passphrase_file
   if [[ "$ENCRYPT_MODE" == "gpg" ]]; then
     need_cmd gpg
+    [[ -n "$ENCRYPT_PASSPHRASE" ]] || die "Passphrase fehlt." "Missing passphrase."
     write_passphrase_file "$ENCRYPT_PASSPHRASE" || \
       die "Passphrase konnte nicht sicher übergeben werden." "Could not hand over the passphrase securely."
   fi
@@ -3709,7 +3735,6 @@ pve_dr_write_bundle() {
       | zstd -T0 -"${ZSTD_LEVEL:-6}" -q \
       > "$PB_PART" || rc=$?
   fi
-  set +o pipefail
   if (( rc != 0 )); then
     if pve_dr_abort_requested; then
       pve_dr_fail "Sicherung abgebrochen: $(pve_dr_abort_reason)" "Backup aborted: $(pve_dr_abort_reason)"
@@ -3746,6 +3771,7 @@ pve_dr_backup_run() {
   name="${BACKUP_NAME:-$(hostname -s 2>/dev/null || echo pve)}"
   name="${name//[^[:alnum:]_-]/}"; [[ -n "$name" ]] || name="pve"
   PB_FINAL="${BACKUP_DIR}/panzer_${name}_${DATE}.pzb"
+  [[ ! -e "$PB_FINAL" ]] || { pve_dr_fail "Datei existiert." "File already exists."; return 1; }
   PB_PART="${PB_FINAL}.part"
   rm -f "$PB_PART"
 
@@ -3762,15 +3788,20 @@ pve_dr_backup_run() {
   pve_monitor_stop
   pve_snap_cleanup_run
 
-  if ! pzb_verify_file "$PB_PART" quiet; then
+  local expected_enc=0
+  [[ "$ENCRYPT_MODE" == gpg ]] && expected_enc=1
+  if ! pzb_prepare_read "$PB_PART" || (( PZB_ENC != expected_enc )) ||
+     ! pzb_verify_file "$PB_PART" quiet; then
     pve_dr_fail "Die geschriebene Sicherungsdatei ist nicht vollständig lesbar." \
                 "The backup file that was written is not fully readable."
     return 1
   fi
 
-  sha="$(sha256sum -b "$PB_PART" | cut -d' ' -f1)"
+  sha="$(sha256sum -b "$PB_PART" | cut -d' ' -f1)" || {
+    pve_dr_fail "Prüfsumme fehlgeschlagen." "Checksum failed."; return 1; }
   mv -f "$PB_PART" "$PB_FINAL" || { pve_dr_fail "Umbenennen fehlgeschlagen." "Rename failed."; return 1; }
-  printf '%s  %s\n' "$sha" "$(basename "$PB_FINAL")" > "${PB_FINAL}.sha256"
+  printf '%s  %s\n' "$sha" "$(basename "$PB_FINAL")" > "${PB_FINAL}.sha256" || {
+    pve_dr_fail "Prüfsummendatei fehlt." "Failed to write checksum file."; return 1; }
   PB_PART=""
   sync
 
@@ -3789,9 +3820,11 @@ pve_dr_backup_run() {
 # des einen Typs nicht die letzte Sicherung des anderen verdrängt.
 pbdr_retention() {
   local nkeep="${KEEP_PVE_DR:-${KEEP:-3}}" n=0 old
-  mapfile -t _pzb < <(ls -1t "$BACKUP_DIR"/panzer_*.pzb 2>/dev/null || true)
+  local prefix="${PB_FINAL%_"$DATE".pzb}"
+  mapfile -t _pzb < <(ls -1t "${prefix}_"????-??-??_??-??-??.pzb 2>/dev/null || true)
   (( ${#_pzb[@]} > nkeep )) || return 0
   for old in "${_pzb[@]:$nkeep}"; do
+    [[ "$old" != "$PB_FINAL" ]] || continue
     [[ -f "$old" ]] || continue
     pbdr_log "Entferne alte Sicherung: $(basename "$old")" "removing old backup: $(basename "$old")"
     rm -f -- "$old" "${old}.sha256"
@@ -3858,12 +3891,12 @@ pzb_read_manifest() {
   rm -f "$PB_MF"
   # Der Plan steht als erster Bestandteil im Strom. Sobald er gelesen ist, wird
   # die Leitung geschlossen - es wird also nicht die ganze Datei gelesen.
-  {
+  (
     pzb_r_open || exit 1
     pzb_r_next || exit 1
     [[ "$PZB_R_PATH" == "manifest.tsv" ]] || { echo "pzb: Manifest fehlt an erster Stelle" >&2; exit 1; }
     pzb_r_member > "$PB_MF" || exit 1
-  } < <(pzb_decode "$f") || rc=$?
+  ) < <(pzb_decode "$f") || rc=$?
   (( rc == 0 )) || { rm -f "$PB_MF"; PB_MF=""; return 1; }
   [[ -s "$PB_MF" ]] || { rm -f "$PB_MF"; PB_MF=""; return 1; }
   head -n1 "$PB_MF" | grep -q '^#panzerbackup-pve-dr' || {
@@ -3876,15 +3909,22 @@ mf_rows()  { awk -F'\t' -v t="$2" '$1==t' "$1"; }
 
 # --- Prüfen -------------------------------------------------------------------
 pzb_verify_file() {
-  local f="${1:?}" quiet="${2:-}" rc=0 n=0 bad=0 tmp got want path
+  local f="${1:?}" quiet="${2:-}" rc=0 n=0 tmp
   tmp="${RUN_DIR}/pzb_verify.$$"; rm -rf "$tmp"; ( umask 077; mkdir -p "$tmp" )
 
-  {
+  pzb_decode "$f" | (
     pzb_r_open || exit 1
     while :; do
       pzb_r_next; local r=$?
       (( r == 2 )) && break
       (( r == 0 )) || exit 1
+      # Check the complete volume list in the pipeline subshell. The caller
+      # retains the original index for the subsequent write pass.
+      if [[ "$quiet" == restore && "$PZB_R_PATH" == volumes/* ]]; then
+        [[ "$PZB_R_PATH" =~ ^volumes/vol_[[:alnum:]_.+-]+\.img$ &&
+           "${PB_R_VOLUMES[$PZB_R_PATH]:-}" == *"|$PZB_R_SIZE" ]] || exit 1
+        unset 'PB_R_VOLUMES[$PZB_R_PATH]'
+      fi
       if [[ "$PZB_R_PATH" == "SHA256SUMS" ]]; then
         printf '%s\n' "$PZB_R_SIZE" >> "$tmp/sizes"
         pzb_r_member > "$tmp/SHA256SUMS" || exit 1
@@ -3894,16 +3934,17 @@ pzb_verify_file() {
         printf '%s  %s\n' "$(cat "$tmp/sha.one")" "$PZB_R_PATH" >> "$tmp/computed"
       fi
     done
+    if [[ "$quiet" == restore ]] && (( ${#PB_R_VOLUMES[@]} != 0 )); then exit 1; fi
     printf '%s\t%s\n' "$PZB_R_COUNT" "$PZB_R_TOTAL" > "$tmp/count"
-  } < <(pzb_decode "$f") || rc=$?
+  ) || rc=$?
 
   if (( rc != 0 )); then rm -rf "$tmp"; return 1; fi
-  [[ -s "$tmp/SHA256SUMS" ]] || { [[ "$quiet" == quiet ]] || msg "[!] Die Prüfsummenliste fehlt in der Sicherung." "[!] The checksum list is missing from the backup."; rm -rf "$tmp"; return 1; }
+  cmp -s "$tmp/computed" "$tmp/SHA256SUMS" || { [[ "$quiet" == quiet ]] || msg "[!] Die Prüfsummenliste fehlt oder weicht ab." "[!] Missing or inconsistent checksum list."; rm -rf "$tmp"; return 1; }
   n="$(wc -l < "$tmp/computed" 2>/dev/null || echo 0)"
   local decl_count decl_total
   IFS=$'\t' read -r decl_count decl_total < "$tmp/count" 2>/dev/null || true
   local sum_bytes
-  sum_bytes="$(awk '{t+=$1} END{printf "%d", t+0}' "$tmp/sizes" 2>/dev/null || echo 0)"
+  sum_bytes="$(awk '{t+=$1} END{printf "%.0f", t+0}' "$tmp/sizes" 2>/dev/null || echo 0)"
   if [[ "$decl_total" =~ ^[0-9]+$ ]] && (( decl_total > 0 && sum_bytes > 0 && decl_total != sum_bytes )); then
     [[ "$quiet" == quiet ]] || msg "  [!] Die Sicherung nennt $(human_bytes "$decl_total"), gelesen wurden $(human_bytes "$sum_bytes")." \
                                    "  [!] The backup declares $(human_bytes "$decl_total"), $(human_bytes "$sum_bytes") were read."
@@ -3915,20 +3956,7 @@ pzb_verify_file() {
     rm -rf "$tmp"; return 1
   fi
 
-  # Jede in SHA256SUMS aufgeführte Datei muss im Strom vorgekommen sein und
-  # denselben Hash haben.
-  while read -r want path; do
-    [[ -n "$path" ]] || continue
-    got="$(awk -v p="$path" '$2==p{print $1; exit}' "$tmp/computed")"
-    if [[ -z "$got" ]]; then bad=$(( bad + 1 ))
-      [[ "$quiet" == quiet ]] || msg "  [!] fehlt in der Sicherung: $path" "  [!] missing from the backup: $path"
-    elif [[ "$got" != "$want" ]]; then bad=$(( bad + 1 ))
-      [[ "$quiet" == quiet ]] || msg "  [!] Prüfsumme weicht ab: $path" "  [!] checksum mismatch: $path"
-    fi
-  done < "$tmp/SHA256SUMS"
-
   rm -rf "$tmp"
-  (( bad == 0 )) || return 1
   [[ "$quiet" == quiet ]] || msg "[✓] ${n} Bestandteile geprüft." "[✓] ${n} components verified."
   return 0
 }
@@ -3958,7 +3986,7 @@ pbdr_restore_plan() {
   PB_R_HOST="$(mf_meta "$mf" hostname)"
   PB_R_PVE="$(mf_meta "$mf" pve_version)"
   PB_R_CREATED="$(mf_meta "$mf" created)"
-  [[ -n "$PB_R_DISK" && -n "$PB_R_VG" ]] || return 1
+  [[ -n "$PB_R_DISK" && -n "$PB_R_VG" && "$PB_R_DISKSIZE" =~ ^[1-9][0-9]*$ ]] || return 1
   return 0
 }
 
@@ -3976,11 +4004,11 @@ pbdr_restore_show_plan() {
   [[ -n "$PB_R_POOL" ]] && printf '  %-22s %s\n' "$(L 'Speicherpool:' 'Storage pool:')" "${PB_R_POOL} ($(human_bytes "${PB_R_POOLSIZE:-0}"))"
   echo
   M "  Wiederhergestellt werden:" "  Will be restored:"
-  while IFS=$'\t' read -r _ role vg lv kind size alloc pool guest key member snap; do
+  while IFS='|' read -r _ role vg lv kind size alloc pool guest key member snap; do
     [[ -n "$lv" ]] || continue
     printf '    %-12s %-26s %-6s %s\n' "${guest:-host}" "${vg}/${lv}" "$kind" "$(human_bytes "${size:-0}")"
     n=$(( n + 1 )); total=$(( total + size ))
-  done < <(mf_rows "$mf" VOL)
+  done < <(mf_rows "$mf" VOL | tr '\t' '|')
   echo
   printf '  %-22s %s\n' "$(L 'Datenträger gesamt:' 'Volumes in total:')" "$n ($(human_bytes "$total"))"
   local g t id st
@@ -4061,9 +4089,31 @@ pbdr_restore_prepare_disk() {
   return 0
 }
 
+# Keep the stream on stdin. Empty guest/key fields in a TSV row are significant.
+declare -A PB_R_VOLUMES=()
+pbdr_index_volumes() {
+  local mf="$1" row role vg lv kind size member extra root_count=0
+  PB_R_VOLUMES=()
+  while IFS= read -r row; do
+    IFS='|' read -r role vg lv kind size member extra <<< "$row"
+    [[ -z "$extra" && "$vg" == "$PB_R_VG" && "$vg" =~ ^[[:alnum:]_+][[:alnum:]_.+-]*$ &&
+       "$lv" =~ ^[[:alnum:]_+][[:alnum:]_.+-]*$ && "$kind" =~ ^(classic|thin)$ &&
+       "$size" =~ ^[1-9][0-9]*$ && "$member" == "volumes/vol_${vg}__${lv}.img" ]] || return 1
+    [[ -z "${PB_R_VOLUMES[$member]:-}" ]] || return 1
+    PB_R_VOLUMES[$member]="$vg|$lv|$kind|$size"
+    if [[ "$role" == host-root ]]; then root_count=$((root_count+1)); fi
+  done < <(awk -F'\t' '$1=="VOL" {print $2 "|" $3 "|" $4 "|" $5 "|" $6 "|" $11}' "$mf")
+  (( root_count == 1 ))
+}
+
+pbdr_write_member() (
+  set -o pipefail
+  pzb_r_member | "$1" "$2"
+)
+
 pbdr_restore_apply_member() {
-  local mf="$PB_MF" path="$PZB_R_PATH" target="$PB_R_TARGET"
-  local n dev role vg lv kind size alloc pool guest key member snap
+  local path="$PZB_R_PATH" target="$PB_R_TARGET"
+  local n dev vg lv kind size
 
   case "$path" in
     manifest.tsv|manifest.json|hardware/*|logs/*)
@@ -4076,26 +4126,27 @@ pbdr_restore_apply_member() {
         return 0 ;;
     SHA256SUMS)      pzb_r_member > "$PB_R_TMP/SHA256SUMS";   return $? ;;
     parts/part-*.img)
+        [[ "$path" =~ ^parts/part-([1-9][0-9]*)\.img$ ]] || return 1
+        n="${BASH_REMATCH[1]}"
         pbdr_restore_prepare_disk || return 1
-        n="${path##*part-}"; n="${n%%.img}"
         dev="$(pb_part_path "$target" "$n")"
         [[ -b "$dev" ]] || { msg "[!] Zielpartition $dev fehlt." "[!] Target partition $dev is missing."; return 1; }
         set_status "$(status_msg "RESTORE: Schreibe Startbereich ($n)..." "RESTORE: Writing boot area ($n)...")"
-        pzb_r_member | pzb_write_plain "$dev"; return "${PIPESTATUS[0]}" ;;
+        pbdr_write_member pzb_write_plain "$dev" ;;
     volumes/vol_*.img)
+        [[ -n "${PB_R_VOLUMES[$path]:-}" ]] || return 1
+        IFS='|' read -r vg lv kind size <<< "${PB_R_VOLUMES[$path]}"
+        [[ "$size" == "$PZB_R_SIZE" ]] || return 1
         pbdr_restore_prepare_disk || return 1
-        while IFS=$'\t' read -r _ role vg lv kind size alloc pool guest key member snap; do
-          [[ "$member" == "$path" ]] || continue
-          [[ -b "/dev/$vg/$lv" ]] || { msg "[!] Zielvolume /dev/$vg/$lv fehlt." "[!] Target volume /dev/$vg/$lv is missing."; return 1; }
-          set_status "$(status_msg "RESTORE: Schreibe ${vg}/${lv}..." "RESTORE: Writing ${vg}/${lv}...")"
-          if [[ "$kind" == "thin" ]]; then
-            pzb_r_member | pzb_write_sparse "/dev/$vg/$lv"; return "${PIPESTATUS[0]}"
-          else
-            pzb_r_member | pzb_write_plain  "/dev/$vg/$lv"; return "${PIPESTATUS[0]}"
-          fi
-        done < <(mf_rows "$mf" VOL)
-        msg "[!] Unbekannter Datenträger im Archiv: $path" "[!] Unknown volume in the archive: $path"
-        return 1 ;;
+        dev="/dev/$vg/$lv"
+        [[ -b "$dev" ]] || { msg "[!] Zielvolume $dev fehlt." "[!] Target volume $dev is missing."; return 1; }
+        set_status "$(status_msg "RESTORE: Schreibe $vg/$lv..." "RESTORE: Writing $vg/$lv...")"
+        if [[ "$kind" == thin ]]; then
+          pbdr_write_member pzb_write_sparse "$dev" || return 1
+        else
+          pbdr_write_member pzb_write_plain "$dev" || return 1
+        fi
+        unset 'PB_R_VOLUMES[$path]' ;;
     *)  pzb_r_skip; return $? ;;
   esac
 }
@@ -4283,7 +4334,7 @@ restore_pve_dr() {
   pzb_read_manifest "$file" || {
     die "Die Sicherungsdatei konnte nicht gelesen werden. Ist die Passphrase richtig?" \
         "The backup file could not be read. Is the passphrase correct?"; }
-  pbdr_restore_plan "$PB_MF" || die "Das Manifest ist unvollständig." "The manifest is incomplete."
+  pbdr_restore_plan "$PB_MF" && pbdr_index_volumes "$PB_MF" || die "Das Manifest ist unvollständig." "The manifest is incomplete."
 
   if [[ -n "${TARGET_DISK:-}" ]]; then
     target="$TARGET_DISK"; [[ -b "$target" ]] || die "Ziel-Disk nicht gefunden: $target" "Target disk not found: $target"
@@ -4294,7 +4345,8 @@ restore_pve_dr() {
   fi
   if [[ -n "$target" ]]; then
     [[ -b "$target" ]] || die "Keine gültige Zieldisk gewählt." "No valid target disk selected."
-    disk_is_protected "$target" && die "Die Zieldisk ist geschützt: $target" "The target disk is protected: $target"
+    target="$(validate_restore_target "$target")" ||
+      die "Ungültiges, aktives oder geschütztes Restore-Ziel." "Invalid, active or protected restore target."
   elif [[ "${RESTORE_DRY_RUN:-}" != "--dry-run" ]]; then
     die "Keine gültige Zieldisk gewählt." "No valid target disk selected."
   fi
@@ -4325,13 +4377,20 @@ restore_pve_dr() {
   ASK "Wiederherstellung wirklich starten?" "Really start the restore?" || {
     msg "Abbruch." "Aborted."; rm -f "$PB_MF"; return 3; }
 
+  # Verify the full stream, including decoder exit status, before overwriting a disk.
+  pzb_verify_file "$file" restore || {
+    msg "[!] Sicherung oder Volume-Zuordnung ungültig." "[!] Invalid backup or volume mapping."
+    return 1
+  }
+  validate_restore_target "$target" >/dev/null || return 1
   clear_status_for_new_run; mark_run_started
   PB_R_TMP="${RUN_DIR}/pzb_restore.$$"; rm -rf "$PB_R_TMP"; ( umask 077; mkdir -p "$PB_R_TMP" )
   PB_R_PREPARED=0
-  trap 'pbdr_restore_umount_all; rm -rf "$PB_R_TMP"; clear_passphrase_file' EXIT INT TERM HUP
+  trap 'pbdr_restore_umount_all; rm -rf "$PB_R_TMP"; clear_passphrase_file' EXIT
+  trap 'exit 130' INT TERM HUP
 
   set_status "$(status_msg "RESTORE: Läuft..." "RESTORE: Running...")"
-  {
+  pzb_decode "$file" | (
     pzb_r_open || exit 1
     while :; do
       pzb_r_next; r=$?
@@ -4339,7 +4398,8 @@ restore_pve_dr() {
       (( r == 0 )) || exit 1
       pbdr_restore_apply_member || exit 1
     done
-  } < <(pzb_decode "$file") || rc=$?
+    (( ${#PB_R_VOLUMES[@]} == 0 && PB_R_PREPARED )) || exit 1
+  ) || rc=$?
 
   if (( rc != 0 )); then
     set_status "$(status_msg "FEHLER: Wiederherstellung abgebrochen" "ERROR: restore aborted")"
@@ -4351,7 +4411,7 @@ restore_pve_dr() {
 
   sync
   if pbdr_restore_mount_system; then
-    pbdr_restore_boot || true
+    pbdr_restore_boot || rc=1
     pbdr_restore_install_snapshot_cleanup || \
       msg "[!] Die Nachbereitung konnte nicht eingerichtet werden." "[!] Could not set up the post-restore step."
     pbdr_restore_validate || rc=1
@@ -4444,7 +4504,7 @@ restore_dispatch() {
   kind="$(restore_detect_format "$cand" || true)"
   msg "[✓] Gewählt: $(basename "$cand")" "[✓] Selected: $(basename "$cand")"
   case "$kind" in
-    pve-dr) restore_pve_dr "$cand" ;;
+    pve-dr) local rc=0; restore_pve_dr "$cand" || rc=$?; clear_passphrase_file; return "$rc" ;;
     raw)    RESTORE_CANDIDATE_OVERRIDE="$cand"; do_restore ;;
     *)      die "Unbekanntes Sicherungsformat: $(basename "$cand")" "Unknown backup format: $(basename "$cand")" ;;
   esac
@@ -4497,7 +4557,7 @@ do_backup_background() {
 #!/usr/bin/env bash
 set -euo pipefail
 
-VERSION="3.0.6"
+VERSION="3.0.7"
 set -E
 trap 'rc=$?; set_status "$(status_msg "FEHLER: Backup abgebrochen (RC=$rc)" "ERROR: Backup aborted (RC=$rc)")"; echo "ERROR (Backup Worker) line $LINENO: $BASH_COMMAND (RC=$rc)"; exit $rc' ERR
 
@@ -4605,7 +4665,7 @@ remove_backups_with_metadata_worker() {
   fi
 
   for old in "$@"; do
-    [[ -f "$old" ]] || continue
+    [[ -f "$old" && "$old" != "$FINAL_FILE" ]] || continue
     old_base="$(basename "$old")"
     old_sfdisk="${old_base%.img*}.sfdisk"
     files+=("$old" "${old}.sha256" "${BACKUP_DIR}/${old_sfdisk}")
@@ -4854,9 +4914,8 @@ pve_quiesce_end() {
   fi
 
   set_status "$(status_msg "BACKUP: Räume alte Backups auf..." "BACKUP: Cleaning up old backups...")"
-  mapfile -t ALL < <(ls -1t \
-    "$BACKUP_DIR"/panzer_*.img "$BACKUP_DIR"/panzer_*.img.zst \
-    "$BACKUP_DIR"/panzer_*.img.gpg "$BACKUP_DIR"/panzer_*.img.zst.gpg 2>/dev/null || true)
+  series="${IMG_PREFIX%_????-??-??_??-??-??}"
+  mapfile -t ALL < <(ls -1t "$BACKUP_DIR/${series}_"????-??-??_??-??-??.img{,.zst,.gpg,.zst.gpg} 2>/dev/null || true)
   if (( ${#ALL[@]} > KEEP )); then
     for old in "${ALL[@]:$KEEP}"; do
       msg "  - Entferne alt: $old" "  - Removing old: $old"
@@ -4936,6 +4995,8 @@ do_backup() {
   local default_name backup_name
   default_name="$(hostname -s 2>/dev/null || echo 'system')"
   backup_name="$(prompt_backup_name "$default_name")"
+  [[ "$backup_name" =~ ^[[:alnum:]._+-]+$ ]] || die "Ungültiger Backup-Name." "Invalid backup name."
+  DATE="$(date +'%Y-%m-%d_%H-%M-%S')"
   IMG_PREFIX="panzer_${backup_name}_${DATE}"
 
   msg "→ Backup-Name: $backup_name" "→ Backup name: $backup_name"
@@ -4945,9 +5006,14 @@ do_backup() {
   FINAL_FILE="${BACKUP_DIR}/${IMG_PREFIX}.img"
   [[ "$USE_COMPRESS" == "true" ]] && FINAL_FILE="${FINAL_FILE}.zst"
   [[ "$ENCRYPT_MODE" == "gpg" ]] && FINAL_FILE="${FINAL_FILE}.gpg"
+  [[ ! -e "$FINAL_FILE" ]] || die "Datei existiert." "File already exists."
   TEMP_FILE="${FINAL_FILE}.part"
   TEMP_SHA="${FINAL_FILE}.sha256.part"
 
+  if [[ "$ENCRYPT_MODE" == gpg ]]; then
+    need_cmd gpg
+    [[ -n "$ENCRYPT_PASSPHRASE" ]] || die "Passphrase fehlt." "Missing passphrase."
+  fi
   cleanup_stale_partial_files
   cleanup_oldest_backups_until_enough_space
 
@@ -5013,7 +5079,7 @@ do_verify() {
 # =====================[ Restore ]=============================================
 do_restore() {
   ensure_tools dd sha256sum lsblk mount chroot
-  local restore_disk="${DISK:-}" dry_no_target=0
+  local restore_disk="" dry_no_target=0
   if [[ -n "${TARGET_DISK:-}" ]]; then
     restore_disk="$TARGET_DISK"; [[ -b "$restore_disk" ]] || die "Angegebene Ziel-Disk nicht gefunden: $restore_disk" "Target disk not found: $restore_disk"
   elif [[ "$RESTORE_DRY_RUN" == "--dry-run" ]] && ! have_tty; then
@@ -5022,10 +5088,8 @@ do_restore() {
     restore_disk="$(select_target_disk "${RUNNING_SYSTEM_DISK:-}")"
   fi
   if (( dry_no_target == 0 )); then
-    [[ -b "$restore_disk" ]] || die "Keine gültige Restore-Zieldisk gewählt" "No valid restore target disk selected"
-  fi
-  if [[ -n "$restore_disk" ]] && disk_is_protected "$restore_disk"; then
-    die "Restore-Ziel ist geschützt (Live-USB, Backup-Medium oder Skript-Quelle): $restore_disk" "Restore target is protected (live USB, backup medium or script source): $restore_disk"
+    restore_disk="$(validate_restore_target "$restore_disk")" ||
+      die "Ungültiges, aktives oder geschütztes Restore-Ziel." "Invalid, active or protected restore target."
   fi
 
   clear_status_for_new_run
@@ -5063,10 +5127,11 @@ do_restore() {
   M "⚠️  ALLE DATEN auf $restore_disk werden überschrieben!" "⚠️  ALL DATA on $restore_disk will be overwritten!"
   ASK "Willst du das Restore wirklich starten?" "Do you really want to start the restore?" || { set_status "$(status_msg "RESTORE: Abgebrochen" "RESTORE: Aborted")"; msg "Abbruch." "Aborted."; return 3; }
 
-  set -o pipefail
+  local write_rc=0
   set_status "$(status_msg "RESTORE: Prüfe Checksumme..." "RESTORE: Verifying checksum...")"
   ( cd "$BACKUP_DIR" && sha256sum -c "$(basename "$CANDIDATE").sha256" >/dev/null ) || die "Checksum-Verify fehlgeschlagen: $(basename "$CANDIDATE")" "Checksum verification failed: $(basename "$CANDIDATE")"
 
+  validate_restore_target "$restore_disk" >/dev/null || return 1
   if [[ "$CANDIDATE" == *.gpg ]]; then
     need_cmd gpg
     if [[ -z "${ENCRYPT_PASSPHRASE:-}" ]]; then
@@ -5091,7 +5156,7 @@ do_restore() {
               --passphrase-file "$3" "$1" \
           | zstd -d -q \
           | dd of="$2" bs=64M status=progress conv=fsync
-        ' pb-restore "$CANDIDATE" "$restore_disk" "$PASSPHRASE_FILE"
+        ' pb-restore "$CANDIDATE" "$restore_disk" "$PASSPHRASE_FILE" || write_rc=$?
     else
       msg "[*] gpg -d | dd …" "[*] gpg -d | dd …"
       set_status "$(status_msg "RESTORE: gpg | dd läuft..." "RESTORE: gpg | dd running...")"
@@ -5101,7 +5166,7 @@ do_restore() {
           gpg --batch --yes --decrypt --pinentry-mode loopback \
               --passphrase-file "$3" "$1" \
           | dd of="$2" bs=64M status=progress conv=fsync
-        ' pb-restore "$CANDIDATE" "$restore_disk" "$PASSPHRASE_FILE"
+        ' pb-restore "$CANDIDATE" "$restore_disk" "$PASSPHRASE_FILE" || write_rc=$?
     fi
     clear_passphrase_file
     trap - EXIT INT TERM HUP
@@ -5113,37 +5178,16 @@ do_restore() {
       bash -c '
         set -o pipefail
         zstd -d -q "$1" | dd of="$2" bs=64M status=progress conv=fsync
-      ' pb-restore "$CANDIDATE" "$restore_disk"
+      ' pb-restore "$CANDIDATE" "$restore_disk" || write_rc=$?
   else
     msg "[*] dd (roh) …" "[*] dd (raw) …"
     set_status "$(status_msg "RESTORE: dd läuft..." "RESTORE: dd running...")"
-    run_inhibited "Panzer-RESTORE läuft / running" dd if="$CANDIDATE" of="$restore_disk" bs=64M status=progress conv=fsync
+    run_inhibited "Panzer-RESTORE läuft / running" dd if="$CANDIDATE" of="$restore_disk" bs=64M status=progress conv=fsync || write_rc=$?
   fi
-  set +o pipefail
-
-  if [[ -n "${DISK:-}" && "$restore_disk" == "$DISK" && "$LIVE_ENV" -eq 0 ]]; then
-    msg "[*] Versuche GRUB zu erneuern …" "[*] Attempting GRUB repair …"
-    local ROOT_CAND
-    ROOT_CAND="$(lsblk -lnpo NAME,TYPE | awk '/lvm/ && /root/{print $1; exit}' || true)"
-    if [[ -z "$ROOT_CAND" ]]; then
-      ROOT_CAND="$(lsblk -lnpo NAME,FSTYPE,SIZE,TYPE "$restore_disk" | awk '$2 ~ /ext4|xfs/ && $4=="part"{print $1,$3}' | sort -k2 -h | tail -n1 | awk '{print $1}' || true)"
-    fi
-    if [[ -n "$ROOT_CAND" ]]; then
-      local EFI_PART
-      EFI_PART="$(lsblk -lnpo NAME,PARTLABEL,PARTTYPE "$restore_disk" | awk '/EFI|EF00|ESP/{print $1; exit}' || true)"
-      mkdir -p /mnt/restore
-      mount "$ROOT_CAND" /mnt/restore || true
-      if [[ -n "${EFI_PART:-}" ]]; then
-        mkdir -p /mnt/restore/boot/efi
-        mount "$EFI_PART" /mnt/restore/boot/efi || true
-      fi
-      for d in /dev /proc /sys; do mount --bind "$d" "/mnt/restore${d}"; done
-      chroot /mnt/restore bash -c "grub-install $restore_disk || true; update-grub || true"
-    else
-      msg "[!] Root-Partition nicht sicher erkannt – GRUB-Reparatur übersprungen." "[!] Root partition not reliably detected – skipping GRUB repair."
-    fi
-  else
-    msg "[*] Restore auf anderer Disk – GRUB-Installation übersprungen." "[*] Restore to different disk – skipping GRUB installation."
+  if (( write_rc != 0 )); then
+    set_status "$(status_msg "FEHLER: Restore unvollständig" "ERROR: incomplete restore")"
+    msg "Schreiben fehlgeschlagen (RC=$write_rc)." "Write failed (RC=$write_rc)."
+    return "$write_rc"
   fi
 
   set_status "$(status_msg "RESTORE: Finalisiere..." "RESTORE: Finalizing...")"
@@ -5637,7 +5681,16 @@ if [[ $# -gt 0 ]]; then
       (( PB_EXIT_RC == 0 )) && post_action_maybe "Backup"
       ;;
     diag) run_diag_export || PB_EXIT_RC=1 ;;
-    verify) verify_dispatch || PB_EXIT_RC=1 ;;
+    verify)
+      shift
+      while (( $# )); do
+        case "$1" in
+          --passfile) ENCRYPT_PASSPHRASE="$(<"${2:?}")"; shift 2 ;;
+          --select-backup) SELECT_BACKUP=true; shift ;;
+          *) die "Unbekannte Option: $1" "Unknown option: $1" ;;
+        esac
+      done
+      verify_dispatch || PB_EXIT_RC=1 ;;
     status) show_status ;;
     log)
       shift

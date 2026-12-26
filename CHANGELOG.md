@@ -2,6 +2,22 @@
 
 All notable changes to this project are documented here.
 
+## v3.0.7 - 2026-12-26
+
+**Check existing PVE-DR backups.** Earlier versions could write an unencrypted `.pzb` even when GPG was selected. Treat those files as sensitive and create a fresh encrypted backup. Updating the script does not encrypt existing files.
+
+- Preserve the requested encryption and post-backup action in the worker. Check the actual encryption mode and verify the completed stream.
+- Validate volume names, sizes and checksums before overwriting a disk. Keep empty manifest fields and payload reads separate. Propagate writer, decoder and boot setup failures.
+- Require an explicit offline restore target. Reject protected disks and unknown restore options. Preserve the last confirmed RAW image during space cleanup and restrict cleanup to the selected series.
+- Test encrypted archives and restore host and guest data to temporary files. A complete boot test on separate hardware is still recommended.
+
+### Weitere Releases vom 26. Dezember 2026
+
+- BorgBase Backup Manager v1.8.25 · [GitHub](https://github.com/ptech2009/borgbase-backup-manager/releases/tag/v1.8.25) · [Codeberg](https://codeberg.org/Ptech09/borgbase-backup-manager/releases/tag/v1.8.25)
+- Debian Upgrade v1.0.7 · [GitHub](https://github.com/ptech2009/debian-upgrade-script/releases/tag/v1.0.7) · [Codeberg](https://codeberg.org/Ptech09/debian-upgrade-script/releases/tag/v1.0.7)
+- Linux Server Security v3.0.10 · [GitHub](https://github.com/ptech2009/linux-server-security/releases/tag/v3.0.10) · [Codeberg](https://codeberg.org/Ptech09/linux-server-security/releases/tag/v3.0.10)
+- Ubuntu Upgrade v2.0.2 · [GitHub](https://github.com/ptech2009/ubuntu-upgrade-script/releases/tag/v2.0.2) · [Codeberg](https://codeberg.org/Ptech09/ubuntu-upgrade-script/releases/tag/v2.0.2)
+
 ## v3.0.6 - 2026-10-19
 
 A RAW backup of a 1.9 TiB disk was refused for a 1 TB target with 870 GiB free, because the space estimate asked for 926 GiB — and in the menu there was no way past that refusal.

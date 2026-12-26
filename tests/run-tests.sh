@@ -33,8 +33,7 @@ sed -n "/<< 'EOFWORKER'$/,/^EOFWORKER$/p" "$SCRIPT" | sed '1d;$d' > "$WORK/worke
 assert_ok  "bash -n Backup-Worker (Heredoc)" bash -n "$WORK/worker.sh"
 if command -v shellcheck >/dev/null 2>&1; then
   n=$(shellcheck -S warning "$SCRIPT" 2>&1 | grep -cE 'SC[0-9]+ \(warning\)' || true)
-  # SC2034 fuer die ungenutzte Farbvariable B stammt aus v2.7.0
-  assert_eq "ShellCheck: keine neuen Warnungen" "$n" "1"
+  assert_eq "ShellCheck: keine neuen Warnungen" "$n" "0"
 else
   skip "ShellCheck" "nicht installiert"
 fi
