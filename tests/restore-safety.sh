@@ -98,3 +98,52 @@ if (cleanup_oldest_backups_until_enough_space) </dev/null >/dev/null 2>&1; then 
 [[ -e "$latest" && -e "$other" && ! -e "$old" ]]
 if (parse_restore_flags --bad --dry-run) >/dev/null 2>&1; then exit 1; fi
 echo 'PASS foreign partials, last backup, shared disk and invalid flags'
+
+# Nur die Signalbehandlung der Worker mit einem echten Kindprozess ausführen.
+# Keine Gäste, Snapshots, Blockgeräte oder Aktionen nach der Sicherung.
+sed -n "/<< 'EOFWORKER'$/,/^EOFWORKER$/p" "$script" |
+  sed '1d;$d' | sed '/^{$/,$d' > "$work/raw-worker"
+cat >> "$work/raw-worker" <<'EOF'
+touch "$TEMP_FILE" "$TEMP_SHA" "$BACKUP_DIR/$IMG_PREFIX.sfdisk"
+run_active sleep 20
+EOF
+cat > "$work/pve-worker" <<'EOF'
+source "$RUN_DIR/../defs"
+pve_run_id_new(){ :; }
+pve_snap_cleanup_orphans(){ :; }
+pbdr_stage_init(){ :; }
+pve_dr_prepare_target(){ PB_FINAL="$TEST_TARGET"; }
+pbdr_collect_hardware(){ :; }
+pbdr_collect_config(){ :; }
+pbdr_collect_disk(){ :; }
+pve_dr_make_snapshots(){ :; }
+pbdr_write_manifest(){ :; }
+pve_monitor_stop(){ :; }
+pve_release_all_guests(){ :; }
+pve_watchdog_disarm(){ :; }
+pve_snap_cleanup_run(){ sleep 1.5; touch "$RUN_DIR/finished"; }
+pve_dr_write_bundle(){ touch "$PB_PART"; sleep 20; }
+pve_dr_backup_run || exit 1
+EOF
+ASK(){ return 0; }
+resume_orphans(){ :; }
+export BACKUP_DIR STATUS_FILE PASSPHRASE_FILE PID_FILE IMG_PREFIX
+for mode in raw pve; do
+  if [[ "$mode" == raw ]]; then ext=img.zst; else ext=pzb; fi
+  export FINAL_FILE="$BACKUP_DIR/$IMG_PREFIX.$ext"
+  export TEMP_FILE="$FINAL_FILE.part" TEMP_SHA="$FINAL_FILE.sha256.part"
+  TEST_TARGET="$FINAL_FILE" setsid bash "$work/$mode-worker" > "$work/$mode.log" 2>&1 &
+  pid=$!
+  echo "$pid" > "$PID_FILE"
+  for ((i=0; i<100; i++)); do
+    [[ -f "$TEMP_FILE" ]] && break
+    sleep 0.05
+  done
+  [[ -f "$TEMP_FILE" ]] || { cat "$work/$mode.log"; exit 1; }
+  do_stop
+  rc=0; wait "$pid" || rc=$?
+  [[ "$rc" == 143 && ! -e "$TEMP_FILE" && ! -e "$TEMP_SHA" && ! -e "$BACKUP_DIR/$IMG_PREFIX.sfdisk" ]]
+  [[ ! -e "$PID_FILE" && -e "$latest" && -e "$BACKUP_DIR/foreign.part" ]]
+  if [[ "$mode" == pve ]]; then [[ -e "$RUN_DIR/finished" ]]; fi
+  echo "PASS $mode stop removes partial files and waits for cleanup"
+done

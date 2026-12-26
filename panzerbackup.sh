@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-VERSION="3.0.8"
+VERSION="3.0.9"
 
 # =====[ Sane defaults for env -i + set -u ]===================================
 : "${LC_ALL:=C}"; export LC_ALL
@@ -922,90 +922,230 @@ low_space_abort_or_warn() {
   die "$de" "$en"
 }
 
-list_existing_backups_oldest_first() {
-  ls -1tr \
-    "$BACKUP_DIR"/panzer_*.img \
-    "$BACKUP_DIR"/panzer_*.img.zst \
-    "$BACKUP_DIR"/panzer_*.img.gpg \
-    "$BACKUP_DIR"/panzer_*.img.zst.gpg 2>/dev/null || true
+# Nur der belegbare Platz im Zieldateisystem zählt, nicht die Größe des
+# USB-Geräts (es kann noch weitere Partitionen enthalten).
+get_capacity_bytes() {
+  df -PB1 "$BACKUP_DIR" | awk 'NR==2 {print $2}'
 }
 
+# Ein zusätzliches Datum im Namen zählt nur dann als laufendes Datum,
+# wenn es bei BEIDEN Sicherungen zum jeweiligen Zeitstempel passt.
+backup_stem_in_series() {
+  local stem="${1##*/}" prefix="${IMG_PREFIX%_"$DATE"}" other other_day today
+  [[ "$stem" =~ ^(panzer_[[:alnum:]._+-]+)_([0-9]{4})-([0-9]{2})-([0-9]{2})_[0-9]{2}-[0-9]{2}-[0-9]{2}$ ]] || return 1
+  other="${BASH_REMATCH[1]}"
+  [[ "$other" == "$prefix" ]] && return 0
+  other_day="${BASH_REMATCH[4]}${BASH_REMATCH[3]}${BASH_REMATCH[2]}"
+  today="${DATE:8:2}${DATE:5:2}${DATE:0:4}"
+  [[ "$prefix" == panzer_?*[-_]"$today" && "$other" == "${prefix%"$today"}$other_day" ]]
+}
+
+# NUL-getrennt, damit auch Leerzeichen und Zeilenumbrüche eindeutig bleiben.
+list_files_oldest_first() {
+  find "$BACKUP_DIR" -maxdepth 1 -type f -printf '%T@ %p\0' |
+    LC_ALL=C sort -zn | cut -zd ' ' -f2-
+}
+
+has_panzerbackup() {
+  local f
+  for f in "$BACKUP_DIR"/LATEST_OK "$BACKUP_DIR"/panzer_*.{img,img.zst,img.gpg,img.zst.gpg} "$BACKUP_DIR"/*.pzb; do
+    [[ -e "$f" || -L "$f" ]] && return 0
+  done
+  return 1
+}
+
+file_in_use() {
+  has_cmd fuser && fuser -s "$@" 2>/dev/null
+}
+
+# Erst nach der Startsperre bzw. im einzigen laufenden PVE-Worker, noch
+# bevor dieser seine eigene Teildatei öffnet. Keine 24 Stunden Wartezeit.
 cleanup_stale_partial_files() {
-  msg "[*] Prüfe auf alte unvollständige Backup-Dateien (*.part) ..." \
-      "[*] Checking for stale partial backup files (*.part) ..."
-  local base series="${IMG_PREFIX%_"$DATE"}_"
-  [[ "$series" == panzer_?*_ ]] || return 1
-  find "$BACKUP_DIR" -maxdepth 1 -type f -name 'panzer_*.part' -mmin +1440 -print0 2>/dev/null | while IFS= read -r -d '' f; do
-    base="${f##*/}"
-    [[ "$base" == "$series"* && "${base#"$series"}" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{2}-[0-9]{2}-[0-9]{2}\.(pzb|img(\.zst)?(\.gpg)?)(\.sha256)?\.part$ ]] || continue
-    [[ -n "$f" ]] || continue
-    msg "  - Entferne unvollständige Datei: $(basename "$f")" \
-        "  - Removing incomplete file: $(basename "$f")"
-    rm -f -- "$f"
+  msg "[*] Prüfe auf unvollständige Sicherungen ..." \
+      "[*] Checking for incomplete backups ..."
+  local f stem final ext found
+  for f in "$BACKUP_DIR"/panzer_*.part; do
+    [[ -f "$f" && ! -L "$f" ]] || continue
+    final="${f%.part}"; final="${final%.sha256}"
+    [[ "$final" =~ ^(.+)\.(pzb|img(\.zst)?(\.gpg)?)$ ]] || continue
+    stem="${BASH_REMATCH[1]}"
+    backup_stem_in_series "$stem" || continue
+    [[ "$final" -ef "$BACKUP_DIR/LATEST_OK" || "$f" -ef "$BACKUP_DIR/LATEST_OK" ]] && continue
+    [[ "$f" == *.sha256.part && -f "$final" ]] && continue
+    file_in_use "$final.part" "$final.sha256.part" && continue
+    msg "  - Entferne unvollständige Datei: ${f##*/}" \
+        "  - Removing incomplete file: ${f##*/}"
+    rm -f -- "$f" || return 1
   done
 
-  # Ein abgebrochener Lauf hinterlässt seine Partitionstabelle und ggf. die
-  # Prüfsummendatei, weil beide vor dem Abbild geschrieben werden. Ohne das
-  # zugehörige Abbild sind sie wertlos und sammeln sich über Jahre an.
-  local meta ext found
-  for meta in "$BACKUP_DIR"/panzer_*.sfdisk "$BACKUP_DIR"/panzer_*.img*.sha256; do
-    [[ -f "$meta" ]] || continue
-    base="$(basename "$meta")"
-    [[ "$base" == "$series"* && "${base#"$series"}" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{2}-[0-9]{2}-[0-9]{2}\.(sfdisk|img(\.zst)?(\.gpg)?\.sha256)$ ]] || continue
-    base="${base%.sfdisk}"; base="${base%.img*}"
-    # Nur die tatsächlichen Abbildendungen zählen. Ein Muster wie ".img*"
-    # würde auch die verwaiste Prüfsummendatei selbst treffen und sie damit
-    # für immer am Leben halten.
+  for f in "$BACKUP_DIR"/panzer_*.sfdisk "$BACKUP_DIR"/panzer_*.img*.sha256 "$BACKUP_DIR"/panzer_*.pzb.sha256; do
+    [[ -f "$f" && ! -L "$f" ]] || continue
+    [[ "$f" =~ ^(.+)\.(sfdisk|(pzb|img(\.zst)?(\.gpg)?)\.sha256)$ ]] || continue
+    stem="${BASH_REMATCH[1]}"
+    backup_stem_in_series "$stem" || continue
     found=0
-    for ext in .img .img.zst .img.gpg .img.zst.gpg; do
-      [[ -f "${BACKUP_DIR}/${base}${ext}" ]] && { found=1; break; }
+    for ext in .img .img.zst .img.gpg .img.zst.gpg .pzb; do
+      if [[ -e "$stem$ext" || -e "$stem$ext.part" || -e "$stem$ext.sha256.part" ]]; then
+        found=1; break
+      fi
     done
     (( found )) && continue
-    msg "  - Entferne verwaiste Metadaten: $(basename "$meta")" \
-        "  - Removing orphaned metadata: $(basename "$meta")"
-    rm -f -- "$meta"
+    file_in_use "$f" && continue
+    msg "  - Entferne verwaiste Metadaten: ${f##*/}" \
+        "  - Removing orphaned metadata: ${f##*/}"
+    rm -f -- "$f" || return 1
   done
   return 0
 }
 
-backup_allocated_bytes() {
-  local old="${1:?}" old_base old_sfdisk path blocks block_size total=0
-  old_base="$(basename "$old")"
-  old_sfdisk="${old_base%.img*}.sfdisk"
-
-  for path in "$old" "${old}.sha256" "${BACKUP_DIR}/${old_sfdisk}"; do
-    [[ -f "$path" ]] || continue
-    read -r blocks block_size < <(stat -c '%b %B' -- "$path") || return 1
-    total=$(( total + blocks * block_size ))
-  done
-  echo "$total"
+backup_matches_run() {
+  local file="${1##*/}" mode="$2"
+  case "$mode" in
+    raw)    [[ "$file" =~ ^(.+)\.img(\.zst)?(\.gpg)?$ ]] || return 1 ;;
+    pve-dr) [[ "$file" =~ ^(.+)\.pzb$ ]] || return 1 ;;
+    *) return 1 ;;
+  esac
+  backup_stem_in_series "${BASH_REMATCH[1]}"
 }
 
-remove_backups_with_metadata() {
-  local old old_base old_sfdisk latest_target="" latest_base="" latest_deleted=0
-  local -a files=()
+# Nur ältere Sicherungen desselben Typs und derselben Serie. Nach jeder
+# Löschung neu messen, auch bei Sparse-Dateien oder geteilten Blöcken.
+delete_older_backups() {
+  local required="$1" mode="$2" latest latest_base old old_base free
+  latest="$(readlink -e -- "$BACKUP_DIR/LATEST_OK")" || return 1
+  [[ -f "$latest" && "${latest%/*}" -ef "$BACKUP_DIR" ]] || return 1
+  backup_matches_run "$latest" "$mode" || return 1
+  latest_base="${latest##*/}"
 
-  if [[ -L "${BACKUP_DIR}/LATEST_OK" ]]; then
-    latest_target="$(readlink -f "${BACKUP_DIR}/LATEST_OK" 2>/dev/null || true)"
-    if [[ -n "$latest_target" ]]; then
-      latest_base="$(basename "$latest_target")"
-    else
-      latest_deleted=1
+  while IFS= read -r -d '' old; do
+    backup_matches_run "$old" "$mode" || continue
+    [[ -f "$old" && ! -L "$old" && "$old" -ot "$latest" && ! "$old" -ef "$latest" ]] || continue
+    old_base="${old##*/}"
+    [[ "$mode" != raw || "${old_base%.img*}" != "${latest_base%.img*}" ]] || continue
+    file_in_use "$old" && continue
+    [[ "$latest" -ef "$BACKUP_DIR/LATEST_OK" ]] || return 1
+    msg "  - Lösche altes Backup: $old_base" "  - Deleting old backup: $old_base"
+    rm -f -- "$old" "${old}.sha256" || return 1
+    if [[ "$mode" == raw ]]; then
+      rm -f -- "${old%.img*}.sfdisk" || return 1
     fi
-  fi
+    free="$(get_free_bytes)" || return 1
+    [[ "$free" =~ ^[0-9]+$ ]] || return 1
+    msg "    → Freier Speicher jetzt: $(human_bytes "$free")" \
+        "    → Free space now: $(human_bytes "$free")"
+    (( free >= required )) && return 0
+  done < <(list_files_oldest_first)
+  return 1
+}
 
-  for old in "$@"; do
-    [[ -f "$old" ]] || continue
-    old_base="$(basename "$old")"
-    old_sfdisk="${old_base%.img*}.sfdisk"
-    files+=("$old" "${old}.sha256" "${BACKUP_DIR}/${old_sfdisk}")
-    [[ "$old_base" == "$latest_base" ]] && latest_deleted=1
+# Fremde Dateien ausschließlich nach Vorschau am Terminal auf einer
+# eingehängten Backup-Platte. Kein rekursives Löschen, keine Auswahl per Pipe.
+can_offer_file_cleanup() {
+  [[ -t 0 && -t 1 && "$AUTO_DELETE_OLDEST" == 1 && ! "$BACKUP_DIR" -ef / ]] &&
+    mountpoint -q -- "$BACKUP_DIR" && ! has_panzerbackup
+}
+
+cleanup_file_info() {
+  local f="$1"
+  case "${f##*/}" in
+    .*|panzer_*|panzerbackup*|LATEST_OK*|*.part|*.pzb) return 1 ;;
+  esac
+  [[ -f "$f" && ! -L "$f" && ! "$f" -ef "$SCRIPT_PATH" &&
+     ! "$f" -ef "$LOG_FILE_DEFAULT" && ! "$f" -ef "${BACKUP_PASSFILE:-}" ]] || return 1
+  # Belegte Blöcke statt scheinbarer Größe. Geräte-/Inode-Nummer und
+  # Änderungszeit identifizieren die Datei auch nach der Rückfrage.
+  stat -c '%h %b %B %d %i %s %z' -- "$f"
+}
+
+offer_file_cleanup() {
+  local required="$1" free="$2" f info links blocks unit bytes i total=0
+  local -a files=() signatures=() sizes=()
+  can_offer_file_cleanup || return 1
+  while IFS= read -r -d '' f; do
+    info="$(cleanup_file_info "$f")" || continue
+    read -r links blocks unit _ <<< "$info"
+    (( links == 1 && blocks > 0 )) || continue
+    file_in_use "$f" && continue
+    bytes=$(( blocks * unit ))
+    files+=("$f"); signatures+=("$info"); sizes+=("$bytes")
+    total=$(( total + bytes ))
+    (( free + total >= required )) && break
+  done < <(list_files_oldest_first)
+
+  if (( free + total < required )); then
+    msg "[!] Die verfügbaren Dateien würden nur $(human_bytes "$total") freigeben. Es fehlen $(human_bytes "$(( required - free ))"). Keine davon wird gelöscht." \
+        "[!] Eligible files would free only $(human_bytes "$total"). Another $(human_bytes "$(( required - free ))") is needed. None will be deleted."
+    return 1
+  fi
+  msg "[!] Keine Panzerbackup-Sicherung gefunden. Es fehlen $(human_bytes "$(( required - free ))")." \
+      "[!] No Panzerbackup found. Another $(human_bytes "$(( required - free ))") is needed."
+  msg "    Zum endgültigen Löschen vorgeschlagen (älteste zuerst)" \
+      "    Proposed for permanent deletion (oldest first)"
+  for i in "${!files[@]}"; do
+    printf '    %10s  %q\n' "$(human_bytes "${sizes[i]}")" "${files[i]}"
   done
+  ASK "    Diese Dateien endgültig löschen, bis genug Platz frei ist?" \
+      "    Permanently delete these files until there is enough space?" || return 1
 
-  (( ${#files[@]} > 0 )) && rm -f -- "${files[@]}"
-  if (( latest_deleted )); then
-    rm -f "${BACKUP_DIR}/LATEST_OK" "${BACKUP_DIR}/LATEST_OK.sha256" "${BACKUP_DIR}/LATEST_OK.sfdisk"
+  # Keine neuen Kandidaten nach der Zustimmung. Änderungen am Ziel oder an
+  # einer der angezeigten Dateien machen die Bestätigung ungültig.
+  can_offer_file_cleanup || return 1
+  for i in "${!files[@]}"; do
+    f="${files[i]}"
+    if [[ "$(cleanup_file_info "$f")" != "${signatures[i]}" ]] || file_in_use "$f"; then
+      msg "[!] Die Dateiauswahl hat sich geändert. Es wird nichts gelöscht." \
+          "[!] The file selection has changed. Nothing will be deleted."
+      return 1
+    fi
+  done
+  for i in "${!files[@]}"; do
+    free="$(get_free_bytes)" || return 1
+    [[ "$free" =~ ^[0-9]+$ ]] || return 1
+    (( free >= required )) && return 0
+    (( free + total >= required )) || return 1
+    f="${files[i]}"
+    [[ "$(cleanup_file_info "$f")" == "${signatures[i]}" ]] || return 1
+    rm -- "$f" || return 1
+    total=$(( total - sizes[i] ))
+    printf '    - %q\n' "$f"
+  done
+  free="$(get_free_bytes)" && [[ "$free" =~ ^[0-9]+$ ]] && (( free >= required ))
+}
+
+# Bei zu geringer Gesamtkapazität (2) oder Messfehlern (3) darf die
+# Bereinigung gar nicht beginnen.
+prepare_backup_space() {
+  local required="$1" mode="$2" capacity free
+  capacity="$(get_capacity_bytes)" || capacity=""
+  free="$(get_free_bytes)" || free=""
+  if [[ ! "$capacity" =~ ^[1-9][0-9]*$ || ! "$free" =~ ^[0-9]+$ || ! "$required" =~ ^[1-9][0-9]*$ ]]; then
+    msg "[!] Speicherplatz nicht ermittelbar. Es wird nichts gelöscht." \
+        "[!] Could not determine disk space. Nothing will be deleted."
+    return 3
   fi
+  if (( capacity < required )); then
+    msg "[!] Backup-Ziel insgesamt zu klein. Kapazität $(human_bytes "$capacity"), benötigt mit Reserve $(human_bytes "$required"). Es wird nichts gelöscht." \
+        "[!] Backup target too small even when empty. Capacity $(human_bytes "$capacity"), required with reserve $(human_bytes "$required"). Nothing will be deleted."
+    return 2
+  fi
+
+  cleanup_stale_partial_files || return 1
+  free="$(get_free_bytes)" || return 1
+  [[ "$free" =~ ^[0-9]+$ ]] || return 1
+  if (( free >= required )); then
+    msg "[✓] Genug Speicherplatz vorhanden." "[✓] Enough free space available."
+    return 0
+  fi
+  if [[ "$AUTO_DELETE_OLDEST" != 1 ]]; then
+    msg "[!] Automatisches Löschen ist deaktiviert." "[!] Automatic deletion is disabled."
+    return 1
+  fi
+  if has_panzerbackup; then
+    delete_older_backups "$required" "$mode" || return 1
+  else
+    offer_file_cleanup "$required" "$free" || return 1
+  fi
+  msg "[✓] Genug Speicherplatz freigeräumt." "[✓] Enough free space has been freed."
 }
 
 cleanup_oldest_backups_until_enough_space() {
@@ -1026,78 +1166,15 @@ cleanup_oldest_backups_until_enough_space() {
         "[*] Required (raw disk size + reserve): $(human_bytes "$required")"
   fi
 
-  if (( free >= required )); then
-    msg "[✓] Genug Speicherplatz vorhanden." "[✓] Enough free space available."
-    return 0
+  local rc=0
+  prepare_backup_space "$required" raw || rc=$?
+  (( rc == 0 )) && return 0
+  if (( rc >= 2 )); then
+    die "Backup abgebrochen. Bitte Backup-Ziel prüfen." "Backup cancelled. Please check the backup target."
   fi
-
-  [[ "$AUTO_DELETE_OLDEST" == "1" ]] || \
-    low_space_abort_or_warn "Zu wenig Speicherplatz auf dem Backup-Ziel und automatisches Löschen ist deaktiviert." \
-        "Not enough free space on backup target and automatic deletion is disabled."
-  [[ "$AUTO_DELETE_OLDEST" == "1" ]] || return 0
-  need_cmd stat
-
-  msg "[!] Zu wenig Speicherplatz. Älteste Backups werden automatisch entfernt..." \
-      "[!] Not enough free space. Oldest backups will be deleted automatically..."
-
-  local old old_bytes free_now bytes_needed estimated index=0
-  local -a DELETE_BATCH=()
-  # Only discard older images of this system. Keep the newest image and
-  # everything since the last confirmed success, even on a shared disk.
-  local prefix="${IMG_PREFIX%_"$DATE"}" latest_ok
-  latest_ok="$(readlink -f "$BACKUP_DIR/LATEST_OK" 2>/dev/null || true)"
-  OLD_BACKUPS=()
-  local image_suffix='^[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{2}-[0-9]{2}-[0-9]{2}\.img(\.zst)?(\.gpg)?$'
-  if [[ -f "$latest_ok" && "$latest_ok" == "$BACKUP_DIR/${prefix}_"* &&
-        "${latest_ok#"$BACKUP_DIR/${prefix}_"}" =~ $image_suffix ]]; then
-    while IFS= read -r old; do
-      [[ "$old" == "$BACKUP_DIR/${prefix}_"* ]] || continue
-      [[ "${old#"$BACKUP_DIR/${prefix}_"}" =~ $image_suffix ]] || continue
-      [[ "$old" -ot "$latest_ok" && ! "$old" -ef "$latest_ok" ]] && OLD_BACKUPS+=("$old")
-    done < <(list_existing_backups_oldest_first)
-  fi
-  if (( ${#OLD_BACKUPS[@]} == 0 )); then
-    low_space_abort_or_warn "Kein altes Backup zum Löschen vorhanden, aber zu wenig Speicherplatz." \
-        "No old backup available for deletion, but there is not enough free space."
-    return 0
-  fi
-
-  free_now="$free"
-  while (( free_now < required && index < ${#OLD_BACKUPS[@]} )); do
-    bytes_needed=$(( required - free_now ))
-    estimated=0
-    DELETE_BATCH=()
-
-    while (( index < ${#OLD_BACKUPS[@]} )); do
-      old="${OLD_BACKUPS[$index]}"
-      index=$(( index + 1 ))
-      [[ -f "$old" ]] || continue
-      DELETE_BATCH+=("$old")
-      old_bytes="$(backup_allocated_bytes "$old" 2>/dev/null || echo 0)"
-      [[ "$old_bytes" =~ ^[0-9]+$ ]] || old_bytes=0
-      estimated=$(( estimated + old_bytes ))
-      (( estimated >= bytes_needed && estimated > 0 )) && break
-    done
-
-    (( ${#DELETE_BATCH[@]} > 0 )) || break
-    for old in "${DELETE_BATCH[@]}"; do
-      msg "  - Lösche altes Backup: $(basename "$old")" \
-          "  - Deleting old backup: $(basename "$old")"
-    done
-    remove_backups_with_metadata "${DELETE_BATCH[@]}"
-    free_now="$(get_free_bytes)"
-    msg "    → Freier Speicher jetzt: $(human_bytes "$free_now")" \
-        "    → Free space now: $(human_bytes "$free_now")"
-  done
-
-  if (( free_now >= required )); then
-    msg "[✓] Genug Speicherplatz freigeräumt." "[✓] Enough free space has been freed."
-    return 0
-  fi
-
-  free_now="$(get_free_bytes)"
-  low_space_abort_or_warn "Trotz Löschen alter Backups nicht genug Speicher frei. Frei: $(human_bytes "$free_now"), benötigt: $(human_bytes "$required")" \
-      "Still not enough free space after deleting old backups. Free: $(human_bytes "$free_now"), required: $(human_bytes "$required")"
+  free="$(get_free_bytes)"
+  low_space_abort_or_warn "Nicht genug Platz. Frei: $(human_bytes "$free"), benötigt: $(human_bytes "$required"). LATEST_OK und andere Serien bleiben geschützt." \
+      "Insufficient space. Free: $(human_bytes "$free"), required: $(human_bytes "$required"). LATEST_OK and other series are protected."
 }
 
 # =====================[ Defaults ]============================================
@@ -1291,7 +1368,7 @@ parse_backup_flags() {
       --post) POST_ACTION="${2:-none}"; POST_ACTION_PRESET="1"; shift 2 ;;
       --encrypt) ENCRYPT_MODE="gpg"; shift ;;
       --no-encrypt) ENCRYPT_MODE="off"; shift ;;
-      --passfile) ENCRYPT_PASSPHRASE="$(<"$2")"; shift 2 ;;
+      --passfile) BACKUP_PASSFILE="$2"; ENCRYPT_PASSPHRASE="$(<"$2")"; shift 2 ;;
       --select-backup) SELECT_BACKUP="true"; shift ;;
       --disk) DISK="$2"; shift 2 ;;
       --name) BACKUP_NAME="$2"; shift 2 ;;
@@ -1393,14 +1470,25 @@ do_stop() {
       "${Y}Stopping running job (PID: $pid) and child processes...${NC}"
   ASK "Wirklich stoppen?" "Really stop?" || { msg "Abbruch." "Aborted."; return 0; }
 
-  signal_process_group_or_tree "$pid" INT
-  sleep 2
+  # Hintergrundprozesse können SIGINT ignorieren. TERM löst in beiden
+  # Workern die Bereinigung aus. Vor KILL bis zu 30 Sekunden darauf warten.
+  [[ "$pid" =~ ^[1-9][0-9]*$ && "$(cat "$PID_FILE" 2>/dev/null)" == "$pid" ]] || return 0
+  local attempt
   signal_process_group_or_tree "$pid" TERM
-  sleep 1
-  if ps -p "$pid" >/dev/null 2>&1 || pgrep -P "$pid" >/dev/null 2>&1; then
+  for (( attempt=0; attempt<150; attempt++ )); do
+    kill -0 "$pid" 2>/dev/null || break
+    sleep 0.2
+  done
+  if kill -0 "$pid" 2>/dev/null; then
     signal_process_group_or_tree "$pid" KILL
+    sleep 0.2
+    if kill -0 "$pid" 2>/dev/null; then
+      msg "[!] Prozess läuft noch. Bitte Status prüfen." "[!] Process still running. Check status."
+      return 1
+    fi
   fi
 
+  [[ ! -e "$PID_FILE" || "$(cat "$PID_FILE" 2>/dev/null)" == "$pid" ]] || return 0
   rm -f "$PID_FILE"
   clear_passphrase_file
   set_status "$(status_msg "GESTOPPT: Manuell abgebrochen" "STOPPED: Aborted manually")"
@@ -2250,8 +2338,19 @@ pve_dr_estimate_space() {
   PB_TARGET_FREE="$(get_free_bytes 2>/dev/null || echo 0)"
   [[ "$PB_TARGET_FREE" =~ ^[0-9]+$ ]] || PB_TARGET_FREE=0
 
-  local required=$(( PB_EST_WRITE + ${MIN_FREE_BYTES:-0} ))
+  # Der echte Lauf darf erst aufräumen, wenn alle anderen Prüfungen
+  # bestanden sind. Diagnose und Dry-Run bleiben rein lesend.
+  [[ "${1:-}" == defer-space ]] && return 0
+  local required=$(( PB_EST_WRITE + ${MIN_FREE_BYTES:-0} )) capacity
   if (( PB_TARGET_FREE < required )); then
+    capacity="$(get_capacity_bytes 2>/dev/null || true)"
+    if [[ "$capacity" =~ ^[1-9][0-9]*$ ]] && (( capacity < required )); then
+      pb_fail "$(L 'Backup-Ziel insgesamt zu klein' 'Backup target too small even when empty')" \
+              "$(L "Kapazität $(human_bytes "$capacity"), benötigt mit Reserve $(human_bytes "$required")." "Capacity $(human_bytes "$capacity"), required with reserve $(human_bytes "$required").")" \
+              "$(L 'Ein größeres Backup-Medium verwenden.' 'Use a larger backup target.')" \
+              "capacity=$capacity required=$required"
+      return 0
+    fi
     pb_fail "$(L 'Zu wenig Platz auf dem Backup-Ziel' 'Not enough space on the backup target')" \
             "$(L "Auf ${BACKUP_DIR} sind $(human_bytes "$PB_TARGET_FREE") frei, benötigt werden voraussichtlich $(human_bytes "$required")." "${BACKUP_DIR} has $(human_bytes "$PB_TARGET_FREE") free, but about $(human_bytes "$required") are needed.")" \
             "$(L 'Ältere Sicherungen entfernen oder ein größeres Backup-Medium verwenden. Die Schätzung enthält bereits eine Sicherheitsreserve.' 'Remove older backups or use a larger backup medium. The estimate already includes a safety margin.')" \
@@ -2492,7 +2591,7 @@ pve_dr_preflight() {
   pve_dr_reconcile_inventory
   pve_cow_plan || true
   pve_thinpool_health
-  pve_dr_estimate_space
+  pve_dr_estimate_space "${1:-}"
 
   if [[ -e /etc/pve/corosync.conf ]]; then
     pb_warn "$(L 'Dieser Host ist Teil eines Clusters' 'This host is part of a cluster')" \
@@ -2787,6 +2886,9 @@ pve_dr_backup_background() {
     BACKUP_NAME="${BACKUP_NAME:-}" DATE="$DATE" \
     ENCRYPT_MODE="$ENCRYPT_MODE" PASSPHRASE_FILE="$PASSPHRASE_FILE" \
     ZSTD_LEVEL="$ZSTD_LEVEL" KEEP="$KEEP" KEEP_PVE_DR="$KEEP_PVE_DR" \
+    AUTO_DELETE_OLDEST="$AUTO_DELETE_OLDEST" MIN_FREE_BYTES="$MIN_FREE_BYTES" \
+    SPACE_ESTIMATE_MODE="$SPACE_ESTIMATE_MODE" SPACE_SAFETY_PERCENT="$SPACE_SAFETY_PERCENT" \
+    SPACE_SAMPLE_COUNT="$SPACE_SAMPLE_COUNT" SPACE_SAMPLE_CHUNK_MIB="$SPACE_SAMPLE_CHUNK_MIB" \
     POST_ACTION="$POST_ACTION" PVE_DR_ALLOW_SHUTDOWN="$PVE_DR_ALLOW_SHUTDOWN" \
     LOG_FILE_OVERRIDE="$LOG_FILE_DEFAULT" \
     nohup setsid bash "$runner" __pve-dr-worker >> "$STARTUP_LOG" 2>&1 &
@@ -2800,6 +2902,26 @@ pve_dr_backup_background() {
     return 1
   fi
   return 0
+}
+
+pve_dr_prepare_target() {
+  local name required
+  name="${BACKUP_NAME:-$(hostname -s 2>/dev/null || echo pve)}"
+  name="${name//[^[:alnum:]_-]/}"; [[ -n "$name" ]] || name="pve"
+  IMG_PREFIX="panzer_${name}_${DATE}"
+  PB_FINAL="${BACKUP_DIR}/${IMG_PREFIX}.pzb"
+  if [[ -e "$PB_FINAL" || -L "$PB_FINAL" ]]; then
+    msg "[!] Datei existiert: $PB_FINAL" "[!] File already exists: $PB_FINAL"
+    return 1
+  fi
+  if ! pve_dr_preflight defer-space; then
+    pve_dr_report_summary
+    return 1
+  fi
+  required=$(( PB_EST_WRITE + MIN_FREE_BYTES ))
+  msg "[*] Benötigt mit Reserve: $(human_bytes "$required"), frei: $(human_bytes "$PB_TARGET_FREE")" \
+      "[*] Required with reserve: $(human_bytes "$required"), free: $(human_bytes "$PB_TARGET_FREE")"
+  prepare_backup_space "$required" pve-dr
 }
 
 pve_dr_backup_start() {
@@ -2824,6 +2946,20 @@ pve_dr_backup_start() {
   if [[ "$ENCRYPT_MODE" == "gpg" ]]; then
     need_cmd gpg
     [[ -n "$ENCRYPT_PASSPHRASE" ]] || die "Passphrase fehlt." "Missing passphrase."
+  fi
+
+  # Der abgekoppelte Worker hat kein Terminal. Nur beim ersten Backup auf
+  # einer bereits belegten Platte die Rückfrage im Vordergrund ermöglichen.
+  # Der Worker prüft danach den tatsächlichen Zustand erneut.
+  DATE="$(date +'%Y-%m-%d_%H-%M-%S')"
+  if can_offer_file_cleanup && [[ -n "$(find "$BACKUP_DIR" -maxdepth 1 -type f ! -name '.*' -print -quit)" ]]; then
+    msg "[*] Prüfe System und Speicherbedarf ..." "[*] Checking system and space requirements ..."
+    if ! ( pve_dr_prepare_target ); then
+      release_start_lock; trap - EXIT
+      return 1
+    fi
+  fi
+  if [[ "$ENCRYPT_MODE" == "gpg" ]]; then
     write_passphrase_file "$ENCRYPT_PASSPHRASE" || \
       die "Passphrase konnte nicht sicher übergeben werden." "Could not hand over the passphrase securely."
   fi
@@ -3584,12 +3720,15 @@ PB_FINAL=""; PB_PART=""; PB_CLEANUP_DONE=0
 pve_dr_cleanup() {
   (( PB_CLEANUP_DONE )) && return 0
   PB_CLEANUP_DONE=1
+  # Die Teildatei vor den potenziell langsamen LVM-Aufräumarbeiten entfernen.
+  if [[ -n "${PB_PART:-}" && -f "$PB_PART" ]]; then
+    rm -f -- "$PB_PART" || msg "[!] Teildatei konnte nicht entfernt werden." "[!] Could not remove partial file."
+  fi
   pve_monitor_stop
   pve_release_all_guests
   pve_watchdog_disarm
   pve_snap_cleanup_run
   pbdr_stage_clean
-  [[ -n "${PB_PART:-}" && -f "${PB_PART:-}" ]] && rm -f "$PB_PART"
   clear_passphrase_file
   return 0
 }
@@ -3802,7 +3941,7 @@ pve_dr_write_bundle() {
 
 # --- Gesamtlauf ---------------------------------------------------------------
 pve_dr_backup_run() {
-  local name sha
+  local sha target_rc=0
   trap 'pve_dr_cleanup; exit 143' TERM
   trap 'pve_dr_cleanup; exit 130' INT
   trap 'pve_dr_cleanup; exit 129' HUP
@@ -3812,19 +3951,23 @@ pve_dr_backup_run() {
   pbdr_stage_init || return 1
 
   set_status "$(status_msg "BACKUP: Prüfe das System..." "BACKUP: Checking the system...")"
-  if ! pve_dr_preflight; then
-    pve_dr_report_summary
-    pve_dr_fail "Das System ist für die Proxmox-Sicherung nicht bereit." \
-                "The system is not ready for the Proxmox backup."
+  pve_dr_prepare_target || target_rc=$?
+  if (( target_rc != 0 )); then
+    case "$target_rc" in
+      2) pve_dr_fail "Backup-Ziel insgesamt zu klein. Es wurde nichts gelöscht." \
+                     "Backup target too small even when empty. Nothing was deleted." ;;
+      3) pve_dr_fail "Speicherplatz nicht ermittelbar." "Could not determine disk space." ;;
+      *) pve_dr_fail "System oder Backup-Ziel nicht bereit. Details im Log." \
+                     "System or backup target not ready. See log for details." ;;
+    esac
     return 1
   fi
-
-  name="${BACKUP_NAME:-$(hostname -s 2>/dev/null || echo pve)}"
-  name="${name//[^[:alnum:]_-]/}"; [[ -n "$name" ]] || name="pve"
-  PB_FINAL="${BACKUP_DIR}/panzer_${name}_${DATE}.pzb"
-  [[ ! -e "$PB_FINAL" ]] || { pve_dr_fail "Datei existiert." "File already exists."; return 1; }
   PB_PART="${PB_FINAL}.part"
-  rm -f "$PB_PART"
+  if [[ -e "$PB_PART" || -L "$PB_PART" ]]; then
+    PB_PART=""
+    pve_dr_fail "Teildatei bereits vorhanden." "Partial file already exists."
+    return 1
+  fi
 
   set_status "$(status_msg "BACKUP: Sammle Systeminformationen..." "BACKUP: Collecting system information...")"
   pbdr_collect_hardware
@@ -4608,7 +4751,7 @@ do_backup_background() {
 #!/usr/bin/env bash
 set -euo pipefail
 
-VERSION="3.0.8"
+VERSION="3.0.9"
 set -E
 trap 'rc=$?; set_status "$(status_msg "FEHLER: Backup abgebrochen (RC=$rc)" "ERROR: Backup aborted (RC=$rc)")"; echo "ERROR (Backup Worker) line $LINENO: $BASH_COMMAND (RC=$rc)"; exit $rc' ERR
 
@@ -4662,6 +4805,10 @@ abort_worker() {
   stop_active_child TERM
   sleep 1
   stop_active_child KILL
+  if [[ ! -e "$FINAL_FILE" ]]; then
+    rm -f -- "$TEMP_FILE" "$TEMP_SHA" "$BACKUP_DIR/$IMG_PREFIX.sfdisk" ||
+      msg "[!] Teildateien konnten nicht entfernt werden." "[!] Could not remove partial files."
+  fi
   clear_passphrase_file
   rm -f "$PID_FILE"
   exit "$rc"
@@ -5057,7 +5204,7 @@ do_backup() {
   FINAL_FILE="${BACKUP_DIR}/${IMG_PREFIX}.img"
   [[ "$USE_COMPRESS" == "true" ]] && FINAL_FILE="${FINAL_FILE}.zst"
   [[ "$ENCRYPT_MODE" == "gpg" ]] && FINAL_FILE="${FINAL_FILE}.gpg"
-  [[ ! -e "$FINAL_FILE" ]] || die "Datei existiert." "File already exists."
+  [[ ! -e "$FINAL_FILE" && ! -L "$FINAL_FILE" ]] || die "Datei existiert." "File already exists."
   TEMP_FILE="${FINAL_FILE}.part"
   TEMP_SHA="${FINAL_FILE}.sha256.part"
 
@@ -5065,8 +5212,9 @@ do_backup() {
     need_cmd gpg
     [[ -n "$ENCRYPT_PASSPHRASE" ]] || die "Passphrase fehlt." "Missing passphrase."
   fi
-  cleanup_stale_partial_files
   cleanup_oldest_backups_until_enough_space
+  [[ ! -e "$TEMP_FILE" && ! -L "$TEMP_FILE" && ! -e "$TEMP_SHA" && ! -L "$TEMP_SHA" ]] ||
+    die "Teildatei bereits vorhanden." "Partial file already exists."
 
   clear_status_for_new_run
   mark_run_started

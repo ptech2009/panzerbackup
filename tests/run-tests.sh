@@ -402,6 +402,7 @@ msg(){ M "$1" "$2"; }; die(){ echo "$1" >&2; exit 1; }
 has_cmd(){ command -v "$1" >/dev/null 2>&1; }; is_running(){ return 1; }
 human_bytes(){ numfmt --to=iec-i --suffix=B "${1:-0}" 2>/dev/null || echo "${1}B"; }
 get_free_bytes(){ echo "${FAKE_FREE:-4200000000000}"; }
+get_capacity_bytes(){ echo "${FAKE_CAPACITY:-5000000000000}"; }
 sample_compression_permille(){ echo 470; }
 pb_redact(){ cat; }
 BACKUP_DIR=/mnt/PANZERBACKUP; MIN_FREE_BYTES=2147483648; SPACE_SAFETY_PERCENT=15
@@ -479,6 +480,8 @@ printf '#!/bin/bash\necho "  1023133351936|1048576|1"\n' > "$P/vgfull/bin/vgs"; 
 assert_grep "zu wenig VG-Platz -> NICHT BEREIT"     "$out" 'NICHT BEREIT'
 mock_pve "$P/small" clean; out="$(FAKE_FREE=1000000 run_preflight "$P/small")"
 assert_grep "Backup-Ziel zu klein -> NICHT BEREIT"  "$out" 'NICHT BEREIT'
+out="$(FAKE_FREE=1000000 FAKE_CAPACITY=2000000 run_preflight "$P/small")"
+assert_grep "Zu kleine Gesamtkapazität auch im Dry-Run erkannt" "$out" 'insgesamt zu klein'
 mock_pve "$P/noroot" clean; rm -f "$P/noroot/bin/id"; out="$(run_preflight "$P/noroot")"
 assert_grep "ohne root -> NICHT BEREIT"             "$out" 'Administratorrechte'
 fi
@@ -597,7 +600,7 @@ fi
 # ==============================================================================
 if want space; then
 echo; echo "== Platzprüfung =="
-sed -n '/^# =====================\[ Platzprüfung \]/,/^list_existing_backups_oldest_first() {/p' "$SCRIPT" \
+sed -n '/^# =====================\[ Platzprüfung \]/,/^# =====================\[ Defaults \]/p' "$SCRIPT" \
   | head -n -1 > "$WORK/space.sh"
 cat > "$WORK/spacerun.sh" <<'EOF'
 set -uo pipefail
@@ -651,6 +654,161 @@ assert_grep "ohne discard: crypttab-Anleitung" "$out" 'luks,discard'
 assert_grep "ohne discard: fstrim genannt"    "$out" 'fstrim'
 printf '#!/bin/bash\nprintf "sda disk 2147450880\\nsda1 part 2147450880\\n"\n' > "$LB/lsblk"
 assert_eq   "ohne LUKS: kein Hinweis"         "$(PATH="$LB:$PATH" DISK=/dev/sda srun low_space_hints)" ""
+
+# Die echte Bereinigung läuft nur im Testverzeichnis. Für den belegten
+# Platz simulieren wir die Auswirkung einzelner Löschungen auf df.
+sed -n '/^pve_dr_prepare_target() {/,/^}/p' "$SCRIPT" >> "$WORK/space.sh"
+# shellcheck disable=SC2034  # Die eingebundenen Funktionen lesen diese Variablen.
+run_cleanup() (
+  set -euo pipefail
+  source "$WORK/space.sh"
+  local scenario="$1"
+  BACKUP_DIR="$WORK/Backup Disk $scenario"
+  mkdir "$BACKUP_DIR"
+  LANG_CHOICE=de; AUTO_DELETE_OLDEST=1; MIN_FREE_BYTES=0
+  SCRIPT_PATH="$SCRIPT"; LOG_FILE_DEFAULT="$BACKUP_DIR/panzerbackup.log"
+  DATE=2026-12-26_10-00-00
+  BACKUP_NAME=demo-mint-panzerbackup-26122026
+  IMG_PREFIX="panzer_${BACKUP_NAME}_${DATE}"
+  msg(){ echo "$1"; }
+  has_cmd(){ command -v "$1" >/dev/null 2>&1; }
+  get_capacity_bytes(){ echo $((1800*1024*1024*1024)); }
+  ASK(){ touch "$BACKUP_DIR/.asked"; return 1; }
+  low_space_abort_or_warn(){ exit 1; }
+
+  local prefix="$BACKUP_DIR/panzer_demo-mint-panzerbackup"
+  local old="${prefix}-20122026_2026-12-20_18-00-00"
+  local next="${prefix}-22122026_2026-12-22_18-00-00"
+  local latest="${prefix}-24122026_2026-12-24_15-00-00"
+  local part="${prefix}-25122026_2026-12-25_12-25-47"
+  local foreign="${prefix}-andere-20122026_2026-12-20_18-00-00"
+  local wrong="${prefix}-30122026_2026-12-20_18-00-00"
+  local ext=.img.zst.gpg
+  get_free_bytes(){ if [[ -f "$old$ext" ]]; then echo $((113*1024*1024*1024)); else echo $((937*1024*1024*1024)); fi; }
+  compute_space_requirements(){ SPACE_REQUIRED_BYTES=$((895*1024*1024*1024)); SPACE_RATIO_PERMILLE=870; }
+  case "$scenario" in
+    files-*)
+      local first="$BACKUP_DIR/Alte Datei" second="$BACKUP_DIR/Zweite Datei" third="$BACKUP_DIR/Neu"
+      mkdir "$BACKUP_DIR/timeshift"
+      for f in "$first" "$second" "$third" "$BACKUP_DIR/timeshift/alt" "$BACKUP_DIR/.privat" \
+               "$LOG_FILE_DEFAULT" "$BACKUP_DIR/fremd.part" "$BACKUP_DIR/mehrfach"; do
+        printf 'abc\n' > "$f"
+        touch -d '5 days ago' "$f"
+      done
+      ln "$BACKUP_DIR/mehrfach" "$BACKUP_DIR/kopie"
+      ln -s "$third" "$BACKUP_DIR/link"
+      touch -d '3 days ago' "$first"
+      touch -d '2 days ago' "$second"
+      touch -d '1 day ago' "$third"
+      local bytes
+      bytes=$(( $(stat -c '%b * %B' "$first") ))
+      get_free_bytes(){
+        local size=0
+        [[ -e "$first" ]] || size=$bytes
+        [[ -e "$second" ]] || size=$((size + bytes))
+        echo "$size"
+      }
+      # Für die Tests zur Zustimmung nur Terminal und Mountpunkt nachbilden.
+      if [[ "$scenario" != files-no-tty ]]; then
+        can_offer_file_cleanup(){ ! has_panzerbackup; }
+      fi
+      ASK(){
+        touch "$BACKUP_DIR/.asked"
+        if [[ "$scenario" == files-replaced ]]; then echo neu >> "$second"; fi
+        [[ "$scenario" != files-decline ]]
+      }
+      local need=$((2 * bytes))
+      case "$scenario" in
+        files-short) need=$((4 * bytes)) ;;
+        files-existing) touch "$foreign.pzb" ;;
+        files-yes)
+          prepare_backup_space "$need" raw > "$WORK/preview" || exit 1
+          grep -q 'Alte' "$WORK/preview" && grep -q 'Zweite' "$WORK/preview" || exit 1
+          if grep -q 'Neu' "$WORK/preview"; then exit 1; fi
+          [[ -e "$BACKUP_DIR/.asked" && ! -e "$first" && ! -e "$second" && -e "$third" &&
+             -e "$BACKUP_DIR/timeshift/alt" && -e "$BACKUP_DIR/.privat" && -L "$BACKUP_DIR/link" &&
+             -e "$LOG_FILE_DEFAULT" && -e "$BACKUP_DIR/fremd.part" && -f "$BACKUP_DIR/mehrfach" ]]
+          exit ;;
+      esac
+      if prepare_backup_space "$need" raw </dev/null; then exit 1; fi
+      [[ -e "$first" && -e "$second" && -e "$third" ]] || exit 1
+      case "$scenario" in
+        files-decline|files-replaced) [[ -e "$BACKUP_DIR/.asked" ]] ;;
+        *) [[ ! -e "$BACKUP_DIR/.asked" ]] ;;
+      esac
+      exit ;;
+    pve-*) ext=.pzb ;;
+  esac
+
+  touch -d '6 days ago' "$foreign$ext" "$wrong$ext" "$foreign$ext.part"
+  touch -d '5 days ago' "$old$ext" "$old$ext.sha256" "$old.sfdisk"
+  touch -d '4 days ago' "$next$ext"
+  touch -d '2 days ago' "$latest$ext" "$latest$ext.sha256" "$latest.sfdisk"
+  ln -s "${latest##*/}$ext" "$BACKUP_DIR/LATEST_OK"
+  touch "$part$ext.part" "$part$ext.sha256.part" "$part.sfdisk"
+  case "$scenario" in
+    small)
+      get_capacity_bytes(){ echo 999; }
+      if prepare_backup_space 1000 raw; then exit 1; else [[ $? == 2 ]] || exit 1; fi
+      [[ -e "$old$ext" && -e "$part$ext.part" && ! -e "$BACKUP_DIR/.asked" ]]
+      exit ;;
+    disabled|missing|foreign|busy)
+      case "$scenario" in
+        disabled) AUTO_DELETE_OLDEST=0 ;;
+        missing) unlink "$BACKUP_DIR/LATEST_OK" ;;
+        foreign) ln -sfn "$foreign$ext" "$BACKUP_DIR/LATEST_OK" ;;
+        busy) exec 8>>"$part$ext.part"; get_free_bytes(){ echo 10000; } ;;
+      esac
+      if [[ "$scenario" == busy ]]; then
+        prepare_backup_space 1000 raw || exit 1
+        [[ -e "$part$ext.part" && -e "$part$ext.sha256.part" && -e "$part.sfdisk" ]] || exit 1
+      elif prepare_backup_space 200000000000 raw; then exit 1; fi
+      [[ -e "$old$ext" && -e "$latest$ext" && ! -e "$BACKUP_DIR/.asked" ]]
+      exit ;;
+    partial)
+      get_free_bytes(){ if [[ -e "$part$ext.part" ]]; then echo 0; else echo 1000; fi; }
+      prepare_backup_space 1000 raw || exit 1
+      [[ -e "$old$ext" && ! -e "$part$ext.part" && ! -e "$part$ext.sha256.part" && ! -e "$part.sfdisk" ]]
+      exit ;;
+    pve-*)
+      touch -d '6 days ago' "$old.img"
+      pve_dr_preflight(){ PB_EST_WRITE=900000000000; PB_TARGET_FREE=$((113*1024*1024*1024)); [[ "$1" == defer-space && "$scenario" != pve-fail ]]; }
+      pve_dr_report_summary(){ :; }
+      if [[ "$scenario" == pve-fail ]]; then
+        if pve_dr_prepare_target; then exit 1; fi
+        [[ -e "$old$ext" && -e "$part$ext.part" ]]
+        exit
+      fi
+      pve_dr_prepare_target || exit 1
+      [[ -e "$old.img" ]] || exit 1 ;;
+    raw)
+      touch -d '6 days ago' "$old.pzb"
+      cleanup_oldest_backups_until_enough_space || exit 1
+      [[ -e "$old.pzb" && ! -e "$old.sfdisk" ]] || exit 1 ;;
+  esac
+  [[ ! -e "$old$ext" && ! -e "$old$ext.sha256" && -e "$next$ext" && -e "$latest$ext" &&
+     -e "$latest$ext.sha256" && -e "$latest.sfdisk" && "$BACKUP_DIR/LATEST_OK" -ef "$latest$ext" &&
+     -e "$wrong$ext" && -e "$foreign$ext" && -e "$foreign$ext.part" &&
+     ! -e "$part$ext.part" && ! -e "$part$ext.sha256.part" && ! -e "$part.sfdisk" ]]
+)
+assert_ok "RAW mit Tagesdatum: nur das älteste Backup samt Metadaten entfernen" run_cleanup raw
+assert_ok "PVE-DR löscht nur ältere .pzb derselben Serie" run_cleanup pve-ok
+assert_ok "Fehler im PVE-Preflight verhindert jede Löschung" run_cleanup pve-fail
+assert_ok "Zu kleine Platte: selbst Teildateien bleiben erhalten" run_cleanup small
+assert_ok "Frische Reste beseitigt, Platz reicht bereits" run_cleanup partial
+if command -v fuser >/dev/null; then
+  assert_ok "Offene Teildatei und zugehörige Metadaten geschützt" run_cleanup busy
+fi
+assert_ok "AUTO_DELETE_OLDEST=0 schützt fertige Backups" run_cleanup disabled
+assert_ok "Fehlendes LATEST_OK sperrt die Löschung fertiger Backups" run_cleanup missing
+assert_ok "Fremdes LATEST_OK schützt beide Serien" run_cleanup foreign
+assert_ok "Fremde Dateien nur nach Vorschau und Bestätigung" run_cleanup files-yes
+assert_ok "Ablehnen lässt alle Dateien stehen" run_cleanup files-decline
+assert_ok "Geänderte Auswahl macht die Zustimmung ungültig" run_cleanup files-replaced
+assert_ok "Keine Rückfrage, wenn die Auswahl nicht ausreicht" run_cleanup files-short
+assert_ok "Keine fremden Dateien ohne Terminal löschen" run_cleanup files-no-tty
+assert_ok "Andere Sicherung auf der Platte verhindert das Angebot" run_cleanup files-existing
+
 fi
 
 # ==============================================================================

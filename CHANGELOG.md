@@ -2,6 +2,13 @@
 
 All notable changes to this project are documented here.
 
+## v3.0.9 - 2026-12-26
+
+- Check total filesystem capacity against the estimated backup size including reserve before deleting files. Keep diagnosis and dry runs read-only.
+- Free space for RAW and PVE-DR one backup at a time, oldest first. Protect `LATEST_OK`, other backup types and unrelated names. Recognize trailing day-month-year dates that match the automatic timestamps.
+- Remove partial files on stop and clean up leftovers from interrupted runs before the next backup, including recently created files from the same series.
+- On a mounted drive without a Panzerbackup, offer a preview of ordinary top-level files only if they could free enough space. Require explicit interactive confirmation, default to no and recheck the selected files before deletion.
+
 ## v3.0.8 - 2026-12-26
 
 On Linux Mint, Panzerbackup could appear to freeze after language selection while Linux recovered the filesystem on a USB drive.

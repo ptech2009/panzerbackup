@@ -14,7 +14,7 @@ Systemdisk defekt  →  neue Disk  →  Live-USB booten  →  Backup wiederherst
                    →  Datei wählen  →  Zieldisk wählen  →  Proxmox bootet wieder
 ```
 
-> **Version 3.0.8 · Hinweis zu PVE-DR-Sicherungen vor Version 3.0.7**
+> **Version 3.0.9 · Hinweis zu PVE-DR-Sicherungen vor Version 3.0.7**
 >
 > Versionen vor 3.0.7 konnten trotz gewählter GPG-Verschlüsselung eine
 > unverschlüsselte `.pzb` schreiben. Behandle betroffene Dateien als
@@ -212,10 +212,44 @@ Bei PVE-DR liest Panzerbackup vor dem ersten Schreibzugriff den vollständigen
 Datenstrom und prüft Prüfsummen, Volume-Namen und Größen. Plane dafür einen
 zusätzlichen Lesedurchlauf ein.
 
-Die automatische RAW-Platzbereinigung schützt `LATEST_OK` und löscht nur
-ältere Images derselben Serie. Zeigt der Link auf eine andere Serie, musst
-du bei Bedarf selbst Platz schaffen. Die Bereinigung unvollständiger Dateien
-berücksichtigt nur passende `.part`-Dateien, die älter als 24 Stunden sind.
+### Platz für ein neues Backup
+
+Die Bereinigung startet erst beim Erstellen einer Sicherung. Einhängen,
+Statusanzeige, Diagnose und Dry-Run löschen keine Sicherungsdateien.
+RAW und PVE-DR verwenden `zstd` (Standardstufe 6). Der Platzbedarf ist
+eine Schätzung einschließlich Reserve.
+
+1. **Gesamtkapazität prüfen.** Wäre schon das leere Zieldateisystem zu
+   klein, bricht Panzerbackup vor jeder Dateilöschung ab.
+2. **Abgebrochene Sicherungen aufräumen.** Beim Stoppen mit `S` entfernt
+   der laufende Prozess seine Teildateien. Nach einem harten Abbruch
+   bereinigt der nächste Lauf passende `.part`-Dateien und verwaiste
+   Prüfsummen und Partitionstabellen der Serie ohne 24 Stunden Wartezeit.
+3. **Bei Platzmangel das älteste Backup entfernen.** Nach jeder Sicherung
+   samt zugehörigen Metadaten misst Panzerbackup den freien Platz erneut.
+   Es berücksichtigt nur Sicherungen derselben Serie und desselben Typs,
+   die älter als die letzte bestätigte Sicherung `LATEST_OK` sind.
+   Diese bleibt geschützt. Fehlt der Link oder gehört er zu einer anderen
+   Serie oder einem anderen Typ, bleiben die fertigen Sicherungen erhalten.
+
+Für eine Serie kannst du einen festen Namen wie `rechner` verwenden. Das
+Skript ergänzt den Zeitstempel selbst. Auch `rechner-20122026` und
+`rechner-24122026` zählen bei der Platzprüfung als eine Serie, wenn das
+Datum am Ende (`-TTMMJJJJ` oder `_TTMMJJJJ`) jeweils dem Sicherungstag
+entspricht.
+
+**Fremde Dateien nur mit Zustimmung.** Fehlt Platz und gibt es noch kein
+Panzerbackup auf der Platte, zeigt das Skript im Terminal einen Vorschlag
+mit Dateipfaden und belegtem Platz an. Es wählt die ältesten regulären
+Dateien direkt am Einhängepunkt zuerst. Ordner wie `timeshift`, versteckte
+Dateien, Links und Panzerbackup-Dateien sind ausgenommen. Reicht die Auswahl
+nicht, erfolgt keine Löschung. **Enter bedeutet Nein.** Nur die angezeigten
+Dateien dürfen nach Bestätigung endgültig gelöscht werden. Ohne Terminal
+bleiben fremde Dateien erhalten.
+
+`AUTO_DELETE_OLDEST=0` schaltet die Platzbereinigung für fertige Backups
+und den Löschvorschlag aus. Die Bereinigung abgebrochener Läufe und die
+Aufbewahrungsregeln nach erfolgreicher Sicherung bleiben aktiv.
 
 ## Verschlüsselung
 
@@ -278,6 +312,8 @@ echter Restore-Test.
 ```bash
 ./tests/run-tests.sh              # ohne root, ohne echte Datenträger
 ./tests/run-tests.sh startup      # Start, Einhängen und Abbruch mit Strg+C
+./tests/run-tests.sh space        # Platzbedarf, Bereinigung und Rückfragen
+bash tests/restore-safety.sh      # Verschlüsselung, Restore und Stopp der Worker
 ./tests/run-tests.sh container    # einzelne Gruppe
 sudo ./tests/requires-root/lvm-thin.sh   # echte LVM-/Thin-Pool-Tests auf Loop-Geräten
 ```
