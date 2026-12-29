@@ -14,7 +14,7 @@ Systemdisk defekt  →  neue Disk  →  Live-USB booten  →  Backup wiederherst
                    →  Datei wählen  →  Zieldisk wählen  →  Proxmox bootet wieder
 ```
 
-> **Version 3.0.9 · Hinweis zu PVE-DR-Sicherungen vor Version 3.0.7**
+> **Version 3.0.10 · Hinweis zu PVE-DR-Sicherungen vor Version 3.0.7**
 >
 > Versionen vor 3.0.7 konnten trotz gewählter GPG-Verschlüsselung eine
 > unverschlüsselte `.pzb` schreiben. Behandle betroffene Dateien als
@@ -121,6 +121,37 @@ zu fragen. Es genügt also, das Skript zu starten.
 
 ---
 
+## Signierte Updates
+
+Installiere einmalig eine vertrauenswürdige Kopie ab **v3.0.10**. Im Hauptmenü
+steht die Skriptversion direkt über der Eingabe. Beim interaktiven Start prüft
+Panzerbackup im Hintergrund, ob es ein neueres stabiles
+[GitHub-Release](https://github.com/ptech2009/panzerbackup/releases/latest) gibt.
+Mit `CHECK_UPDATES=no` lässt sich diese Abfrage abschalten. Kommandozeilenaufrufe
+und Hintergrundjobs führen sie nie aus.
+
+Mit **U** prüfst du manuell. Vergleiche die Versionen und den angezeigten
+Installationspfad. Enter bricht ab. Mit **j** bestätigst du den Download von
+`panzerbackup.sh` und `panzerbackup.sh.sig`. Benötigt werden `curl`, OpenSSH
+mit `ssh-keygen -Y verify`, `flock` und Schreibrechte im Skriptverzeichnis.
+Panzerbackup prüft die Signatur mit dem eingebauten öffentlichen Schlüssel für
+dieses Projekt und diese Version. Zusätzlich prüft es Versionsangabe und
+Bash-Syntax. Bei einem Fehler oder laufenden Backup oder Restore bleibt die
+Skriptdatei unverändert.
+
+Vor dem Austausch entsteht eine Kopie namens
+`<Skript>.bak-<Version>-<Zeitstempel>`. Der lokale Dateiname, der Eigentümer
+und die Zugriffsrechte bleiben beim atomaren Austausch erhalten. Starte das
+Skript anschließend neu. Für eine Rückkehr zur vorherigen Version beende
+Panzerbackup und kopiere die Sicherung zurück. Eigene Codeänderungen solltest
+du separat aufbewahren.
+
+Für neue Releases signieren die Maintainer das fertige Skript lokal mit
+`RELEASE_SIGNING_KEY=/Pfad/zum/Schlüssel bash tools/sign-release.sh --sign`.
+Skript und öffentliche `.sig` gehören in denselben Commit. Der Release-Workflow
+prüft die Signatur und veröffentlicht beide Dateien. Den privaten Schlüssel
+außerhalb des Repositorys aufbewahren und gesondert sichern.
+
 ## Bedienung
 
 Ohne Argumente startet ein Menü. Mehr muss man nicht kennen:
@@ -133,6 +164,7 @@ Ohne Argumente startet ein Menü. Mehr muss man nicht kennen:
 5) Log anzeigen
 
 E) Erweiterte Optionen
+U) Update prüfen und installieren
 0) Beenden
 ```
 

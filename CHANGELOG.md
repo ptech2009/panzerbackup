@@ -2,6 +2,13 @@
 
 All notable changes to this project are documented here.
 
+## v3.0.10 - 2026-12-29
+
+- See the script version at the main menu prompt and a link when a newer stable GitHub release is available. Set `CHECK_UPDATES=no` to skip automatic checks. CLI and backup workers stay offline for updates.
+- Choose **U** to check manually. Installation requires confirmation. Panzerbackup verifies the project- and version-specific OpenSSH signature, version and syntax before replacing the script. Backups and restores block installation.
+- The previous script is saved alongside the new version. Restart Panzerbackup after updating.
+- Download `panzerbackup.sh` and `panzerbackup.sh.sig` from the release. Earlier versions need a one-time manual upgrade to enable **U**.
+
 ## v3.0.9 - 2026-12-26
 
 - Check total filesystem capacity against the estimated backup size including reserve before deleting files. Keep diagnosis and dry runs read-only.

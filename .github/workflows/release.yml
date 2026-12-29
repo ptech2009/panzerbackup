@@ -12,10 +12,17 @@ jobs:
   release:
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    env:
+      SCRIPT_FILE: panzerbackup.sh
 
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      - name: Verify the signed script and release tag
+        run: |
+          bash tools/sign-release.sh --verify "$GITHUB_REF_NAME"
+          bash tests/signed-update.sh
 
       - name: Determine release info
         id: info
@@ -46,7 +53,7 @@ jobs:
           if gh release view "${{ steps.info.outputs.tag }}" >/dev/null 2>&1; then
             echo "GitHub release already exists."
           else
-            gh release create "${{ steps.info.outputs.tag }}" \
+            gh release create "$GITHUB_REF_NAME" "$SCRIPT_FILE" "$SCRIPT_FILE.sig" \
               --title "${{ steps.info.outputs.title }}" \
               --notes-file release-notes.md
           fi
@@ -79,7 +86,14 @@ jobs:
               }')" )"
 
           if [ "$RESPONSE" = "201" ]; then
-            echo "Codeberg release created."
+            release_id="$(jq -er .id /tmp/codeberg-release-response.json)"
+            for file in "$SCRIPT_FILE" "$SCRIPT_FILE.sig"; do
+              curl -fsS --retry 2 -o /dev/null \
+                -H "Authorization: token ${CODEBERG_TOKEN}" \
+                -F "attachment=@${file}" \
+                "https://codeberg.org/api/v1/repos/${CODEBERG_OWNER}/${CODEBERG_REPO}/releases/${release_id}/assets?name=${file}"
+            done
+            echo "Codeberg release and signed files published."
           elif [ "$RESPONSE" = "409" ]; then
             echo "Codeberg release already exists."
           else
