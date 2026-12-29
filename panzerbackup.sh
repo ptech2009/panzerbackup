@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-VERSION="3.0.10"
+VERSION="3.0.11"
 
 # =====[ Sane defaults for env -i + set -u ]===================================
 : "${LC_ALL:=C}"; export LC_ALL
@@ -261,63 +261,108 @@ format_elapsed() {
 localize_status_text() {
   local s="${1:-}"
 
-  # Zweisprachig abgelegt: die passende Hälfte nehmen, fertig.
+  # Die aktuelle Menüsprache entscheidet, unabhängig vom laufenden Worker.
   if [[ "$s" == *$'\t'* ]]; then
-    if [[ "$LANG_CHOICE" == "de" ]]; then printf '%s\n' "${s%%$'\t'*}"
-    else                                  printf '%s\n' "${s#*$'\t'}"; fi
-    return 0
+    if [[ "$LANG_CHOICE" == de ]]; then
+      printf '%s\n' "${s%%$'\t'*}"
+      return 0
+    fi
+    s="${s#*$'\t'}"
+    # Bis 3.0.10 konnte der Überwachungsprozess auch in der englischen
+    # Hälfte einen deutschen Abbruchgrund hinterlassen.
+    case "$s" in
+      "ERROR: Backup aborted: "*|"ERROR: Aborted: "*) ;;
+      *) printf '%s\n' "$s"; return 0 ;;
+    esac
   fi
 
-  # Einsprachig - eine ältere Statusdatei oder ein Lauf einer früheren Version.
-  # Diese Liste bedient nur noch solche Altfälle (bis v3.0.4) und wächst für
-  # neue Meldungen nicht mehr mit; die stehen zweisprachig in der Datei.
-  if [[ "$LANG_CHOICE" == "en" ]]; then
-    s="${s//Schreibe Sicherungsdatei.../Writing backup file...}"
-    s="${s//Erzeuge Momentaufnahme des Systems.../Creating system snapshot...}"
-    s="${s//Momentaufnahme /Snapshot }"
-    s="${s//Baue Speicherstruktur auf.../Building the storage layout...}"
-    s="${s//Prüfe die Sicherungsdatei.../Verifying the backup file...}"
-    s="${s//Prüfe das System.../Checking the system...}"
-    s="${s//Sammle Systeminformationen.../Collecting system information...}"
-    s="${s//Wird gestartet.../Starting...}"
-    s="${s//GESTOPPT: Manuell abgebrochen/STOPPED: Aborted manually}"
-  fi
-
-  if [[ "$LANG_CHOICE" == "en" ]]; then
-    s="${s//Proxmox VMs\/CTs werden pausiert.../Pausing Proxmox VMs\/CTs...}"
-    s="${s//VMs\/CTs werden fortgesetzt.../Resuming VMs\/CTs...}"
-    s="${s//Erstelle Partitionstabelle.../Creating partition table...}"
-    s="${s//Kopiere Disk-Image.../Copying disk image...}"
-    s="${s//Räume alte Backups auf.../Cleaning up old backups...}"
-    s="${s//Prüfe Checksumme.../Verifying checksum...}"
-    s="${s//Verwende /Using }"
-    s="${s//Dry-Run abgeschlossen/Dry-run completed}"
-    s="${s//Erfolgreich abgeschlossen/Completed successfully}"
-    s="${s//Initialisiere.../Initializing...}"
-    s="${s//Finalisiere.../Finalizing...}"
-    s="${s//Abgebrochen/Aborted}"
-    s="${s//FEHLER:/ERROR:}"
-    s="${s// läuft.../ running...}"
-    s="${s// läuft/ running}"
-  else
-    s="${s//Pausing Proxmox VMs\/CTs.../Proxmox VMs\/CTs werden pausiert...}"
-    s="${s//Resuming VMs\/CTs.../VMs\/CTs werden fortgesetzt...}"
-    s="${s//Creating partition table.../Erstelle Partitionstabelle...}"
-    s="${s//Copying disk image.../Kopiere Disk-Image...}"
-    s="${s//Cleaning up old backups.../Räume alte Backups auf...}"
-    s="${s//Verifying checksum.../Prüfe Checksumme...}"
-    s="${s//Using /Verwende }"
-    s="${s//Dry-run completed/Dry-Run abgeschlossen}"
-    s="${s//Completed successfully/Erfolgreich abgeschlossen}"
-    s="${s//Initializing.../Initialisiere...}"
-    s="${s//Finalizing.../Finalisiere...}"
-    s="${s//Aborted/Abgebrochen}"
-    s="${s//ERROR:/FEHLER:}"
-    s="${s// running.../ läuft...}"
-    s="${s// running/ läuft}"
-  fi
-
-  echo "$s"
+  # Einsprachige Altfälle bis 3.0.4. Nur den Meldungsanfang übersetzen,
+  # damit Pfade, Dateinamen und unbekannte Texte unverändert bleiben.
+  local prefix="" from to i guest="" flag=""
+  case "$s" in
+    "BACKUP: "*|"RESTORE: "*) prefix="${s%%:*}: "; s="${s#*: }" ;;
+    "FEHLER: "*|"ERROR: "*)
+      if [[ "$LANG_CHOICE" == de ]]; then prefix="FEHLER: "; else prefix="ERROR: "; fi
+      s="${s#*: }"
+      if [[ "$s" =~ ^((VM|Container)\ [0-9]+\ )(.*)$ ]]; then
+        prefix+="${BASH_REMATCH[1]}"; s="${BASH_REMATCH[3]}"
+        if [[ "$s" =~ \(([a-z-]+=0)\) ]]; then flag="${BASH_REMATCH[1]}"; fi
+      elif [[ "$s" =~ ^Snapshot\ (für|for)\ ((qemu|lxc)/[0-9]+)\  ]]; then
+        guest="${BASH_REMATCH[2]}"
+      fi
+      case "$s" in
+        "Sicherung abgebrochen: "*|"Backup aborted: "*|"Abbruch: "*|"Aborted: "*)
+          if [[ "$LANG_CHOICE" == de ]]; then prefix+="Sicherung abgebrochen: "; else prefix+="Backup aborted: "; fi
+          s="${s#*: }" ;;
+      esac ;;
+  esac
+  local -a legacy=(
+    "GESTOPPT: Manuell abgebrochen" "STOPPED: Aborted manually"
+    "Wird gestartet..." "Starting..."
+    "Initialisiere..." "Initializing..."
+    "Finalisiere..." "Finalizing..."
+    "Erzeuge Momentaufnahme des Systems..." "Creating system snapshot..."
+    "Momentaufnahme des Systemdatenträgers fehlgeschlagen." "Snapshot of the system volume failed."
+    "Snapshot für $guest fehlgeschlagen." "Snapshot for $guest failed."
+    "Momentaufnahme " "Snapshot "
+    "darf nicht angehalten werden ($flag) und ein Herunterfahren wurde nicht erlaubt." "must not be paused ($flag) and shutdown was not permitted."
+    "ließ sich nicht herunterfahren." "could not be shut down."
+    "ließ sich nicht anhalten (Gastagent)." "could not be frozen (guest agent)."
+    "ließ sich nicht anhalten." "could not be frozen."
+    "Schreibe Sicherungsdatei..." "Writing backup file..."
+    "Prüfe die Sicherungsdatei..." "Verifying the backup file..."
+    "Prüfe das System..." "Checking the system..."
+    "Sammle Systeminformationen..." "Collecting system information..."
+    "Proxmox VMs/CTs werden pausiert..." "Pausing Proxmox VMs/CTs..."
+    "VMs/CTs werden fortgesetzt..." "Resuming VMs/CTs..."
+    "Erstelle Partitionstabelle..." "Creating partition table..."
+    "Kopiere Disk-Image..." "Copying disk image..."
+    "Räume alte Backups auf..." "Cleaning up old backups..."
+    "Läuft..." "Running..."
+    "dd | zstd | gpg läuft" "dd | zstd | gpg running"
+    "dd | zstd läuft" "dd | zstd running"
+    "gpg | zstd | dd läuft" "gpg | zstd | dd running"
+    "gpg | dd läuft" "gpg | dd running"
+    "zstd | dd läuft" "zstd | dd running"
+    "dd läuft" "dd running"
+    "Lege Partitionen an..." "Creating partitions..."
+    "Baue Speicherstruktur auf..." "Building the storage layout..."
+    "Schreibe Startbereich " "Writing boot area "
+    "Schreiben der Sicherungsdatei fehlgeschlagen (RC=" "Writing the backup file failed (RC="
+    "Schreibe " "Writing "
+    "Stelle Startfähigkeit her..." "Restoring bootability..."
+    "Prüfe Checksumme..." "Verifying checksum..."
+    "Verwende " "Using "
+    "Dry-Run abgeschlossen" "Dry-run completed"
+    "Mit Warnungen abgeschlossen" "Completed with warnings"
+    "Erfolgreich abgeschlossen - Neustart in 5 Sekunden ..." "Completed successfully - rebooting in 5 seconds ..."
+    "Erfolgreich abgeschlossen - Shutdown in 5 Sekunden ..." "Completed successfully - shutting down in 5 seconds ..."
+    "Erfolgreich abgeschlossen" "Completed successfully"
+    "Abgebrochen" "Aborted"
+    "Start fehlgeschlagen – siehe " "start failed – see "
+    "Worker-Start fehlgeschlagen – siehe " "Worker start failed – see "
+    "Backup abgebrochen (RC=" "Backup aborted (RC="
+    "Backup-Stream fehlgeschlagen (RC=" "Backup stream failed (RC="
+    "Checksum-Verify fehlgeschlagen" "Checksum verify failed"
+    "Wiederherstellung abgebrochen" "restore aborted"
+    "Restore unvollständig" "incomplete restore"
+    "Die Sicherungsdatei ist leer." "The backup file is empty."
+    "Das System ist für die Proxmox-Sicherung nicht bereit." "The system is not ready for the Proxmox backup."
+    "Startbereich konnte nicht gesichert werden." "Could not capture the boot area."
+    "Manifest konnte nicht geschrieben werden." "Could not write the manifest."
+    "Die geschriebene Sicherungsdatei ist nicht vollständig lesbar." "The backup file that was written is not fully readable."
+    "Umbenennen fehlgeschlagen." "Rename failed."
+    "Speicherpool zu voll (" "Storage pool too full ("
+    "Verwaltungsbereich des Speicherpools zu voll (" "Storage pool metadata too full ("
+    "Snapshot-Bereich fast voll (" "Snapshot area almost full ("
+  )
+  for ((i=0; i<${#legacy[@]}; i+=2)); do
+    if [[ "$LANG_CHOICE" == de ]]; then from="${legacy[i+1]}"; to="${legacy[i]}"
+    else from="${legacy[i]}"; to="${legacy[i+1]}"; fi
+    [[ "$s" == "$to"* ]] && break
+    if [[ "$s" == "$from"* ]]; then s="$to${s#"$from"}"; break; fi
+  done
+  printf '%s%s\n' "$prefix" "$s"
 }
 get_status() {
   if [[ -s "$STATUS_FILE" ]]; then
@@ -328,15 +373,14 @@ get_status() {
 }
 get_status_formatted() {
   local s; s="$(get_status)"
-  if [[ "$s" == *"FEHLER"* || "$s" == *"ERROR"* || "$s" == *"failed"* || "$s" == *"abgebrochen"* || "$s" == *"aborted"* ]]; then
-    echo "${R}${s}${NC}"
-  elif [[ "$s" == *"Erfolgreich"* || "$s" == *"completed successfully"* || "$s" == *"Erfolgreich abgeschlossen"* || "$s" == *"Backup completed"* ]]; then
-    echo "${G}${s}${NC}"
-  elif [[ "$s" == *"BACKUP"* || "$s" == *"RESTORE"* || "$s" == *"dd"* || "$s" == *"zstd"* || "$s" == *"gpg"* || "$s" == *"Finalizing"* || "$s" == *"Finalisiere"* ]]; then
-    echo "${Y}${s}${NC}"
-  else
-    echo "$s"
-  fi
+  # Nicht den Dateinamen auswerten, der z. B. „ERROR“ enthalten kann.
+  case "$s" in
+    FEHLER:*|ERROR:*|GESTOPPT:*|STOPPED:*|"RESTORE: Abgebrochen"|"RESTORE: Aborted") echo "${R}${s}${NC}" ;;
+    "BACKUP: Erfolgreich abgeschlossen"*|"BACKUP: Completed successfully"*|\
+    "RESTORE: Erfolgreich abgeschlossen"*|"RESTORE: Completed successfully"*) echo "${G}${s}${NC}" ;;
+    BACKUP:*|RESTORE:*) echo "${Y}${s}${NC}" ;;
+    *) echo "$s" ;;
+  esac
 }
 clear_status_for_new_run() { : > "$STATUS_FILE"; rm -f "$START_TS_FILE"; }
 
@@ -3392,7 +3436,6 @@ pve_snap_name() {
 }
 
 pve_dr_abort_requested() { [[ -f "${PB_ABORT_FILE:-/nonexistent}" ]]; }
-pve_dr_abort_reason()    { cat "${PB_ABORT_FILE:-/nonexistent}" 2>/dev/null || true; }
 pve_dr_request_abort()   { ( umask 077; printf '%s\n' "${1:-unbekannt}" > "$PB_ABORT_FILE" ) 2>/dev/null || true; }
 
 # --- Snapshots ---------------------------------------------------------------
@@ -3625,17 +3668,20 @@ pve_monitor_start() {
         set -- $(lvs --noheadings --nosuffix -o data_percent,metadata_percent "$vg/$pool" 2>/dev/null)
         d="${1:-0}"; m="${2:-0}"
         if ge "$d" "$dmax"; then
-          printf "Speicherpool zu voll (%s %%)\n" "$d" > "$abort"; kill -TERM "$worker" 2>/dev/null; exit 0
+          printf "Speicherpool zu voll (%s %%)\tStorage pool too full (%s %%)\n" "$d" "$d" > "$abort"
+          kill -TERM "$worker" 2>/dev/null; exit 0
         fi
         if ge "$m" "$mmax"; then
-          printf "Verwaltungsbereich des Speicherpools zu voll (%s %%)\n" "$m" > "$abort"; kill -TERM "$worker" 2>/dev/null; exit 0
+          printf "Verwaltungsbereich des Speicherpools zu voll (%s %%)\tStorage pool metadata too full (%s %%)\n" "$m" "$m" > "$abort"
+          kill -TERM "$worker" 2>/dev/null; exit 0
         fi
       fi
       if [ -n "$cowlv" ]; then
         c=$(lvs --noheadings --nosuffix -o data_percent "$cowlv" 2>/dev/null | tr -d " ")
         [ -z "$c" ] && continue
         if ge "$c" "$cowabort"; then
-          printf "Snapshot-Bereich fast voll (%s %%)\n" "$c" > "$abort"; kill -TERM "$worker" 2>/dev/null; exit 0
+          printf "Snapshot-Bereich fast voll (%s %%)\tSnapshot area almost full (%s %%)\n" "$c" "$c" > "$abort"
+          kill -TERM "$worker" 2>/dev/null; exit 0
         fi
         if ge "$c" "$cowext"; then
           lvextend -L +25%LV "$cowlv" >/dev/null 2>&1 || true
@@ -3892,6 +3938,14 @@ pve_dr_fail() {
   return 1
 }
 
+pve_dr_fail_monitor() {
+  local reason
+  reason="$(cat "$PB_ABORT_FILE" 2>/dev/null || true)"
+  [[ -n "$reason" ]] || reason="$(status_msg 'Grund unbekannt' 'unknown reason')"
+  pve_dr_fail "Sicherung abgebrochen: $(LANG_CHOICE=de localize_status_text "$reason")" \
+              "Backup aborted: $(LANG_CHOICE=en localize_status_text "$reason")"
+}
+
 # --- Gäste anhalten und Snapshots erzeugen -----------------------------------
 pb_guest_volumes_of() {
   local t="${1:?}" id="${2:?}" v vt vi vk vg lv kind
@@ -4017,7 +4071,7 @@ pve_dr_make_snapshots() {
     (( vc > 0 )) || continue
     set_status "$(status_msg "BACKUP: Momentaufnahme ${t}/${id}..." "BACKUP: Snapshot ${t}/${id}...")"
     pve_dr_snapshot_one_guest "$t" "$id" "$st" || return 1
-    pve_dr_abort_requested && { pve_dr_fail "Abbruch: $(pve_dr_abort_reason)" "Aborted: $(pve_dr_abort_reason)"; return 1; }
+    pve_dr_abort_requested && { pve_dr_fail_monitor; return 1; }
   done
   pbdr_log "Alle Momentaufnahmen erstellt, alle Gäste laufen wieder" \
            "all snapshots created, all guests running again"
@@ -4078,7 +4132,7 @@ pve_dr_write_bundle() {
   fi
   if (( rc != 0 )); then
     if pve_dr_abort_requested; then
-      pve_dr_fail "Sicherung abgebrochen: $(pve_dr_abort_reason)" "Backup aborted: $(pve_dr_abort_reason)"
+      pve_dr_fail_monitor
     else
       pve_dr_fail "Schreiben der Sicherungsdatei fehlgeschlagen (RC=$rc)." "Writing the backup file failed (RC=$rc)."
     fi
@@ -4093,7 +4147,7 @@ pve_dr_write_bundle() {
 # --- Gesamtlauf ---------------------------------------------------------------
 pve_dr_backup_run() {
   local sha target_rc=0
-  trap 'pve_dr_cleanup; exit 143' TERM
+  trap 'if pve_dr_abort_requested; then pve_dr_fail_monitor || true; else pve_dr_cleanup; fi; exit 143' TERM
   trap 'pve_dr_cleanup; exit 130' INT
   trap 'pve_dr_cleanup; exit 129' HUP
 
@@ -4904,7 +4958,7 @@ do_backup_background() {
 #!/usr/bin/env bash
 set -euo pipefail
 
-VERSION="3.0.10"
+VERSION="3.0.11"
 set -E
 trap 'rc=$?; set_status "$(status_msg "FEHLER: Backup abgebrochen (RC=$rc)" "ERROR: Backup aborted (RC=$rc)")"; echo "ERROR (Backup Worker) line $LINENO: $BASH_COMMAND (RC=$rc)"; exit $rc' ERR
 
@@ -4918,7 +4972,6 @@ has_cmd() { command -v "$1" >/dev/null 2>&1; }
 clear_passphrase_file() { rm -f -- "${PASSPHRASE_FILE:-}" 2>/dev/null || true; }
 
 ACTIVE_CHILD_PID=""
-ABORT_REQUESTED=false
 
 kill_descendants_worker() {
   local parent="${1:?}" sig="${2:?}" child
@@ -4951,7 +5004,6 @@ abort_worker() {
   local sig="${1:-TERM}" rc=143
   [[ "$sig" == "INT" ]] && rc=130
   trap - INT TERM HUP ERR
-  ABORT_REQUESTED=true
   set_status "$(status_msg "GESTOPPT: Manuell abgebrochen" "STOPPED: Aborted manually")"
   msg "[!] Abbruchsignal empfangen - beende aktive Backup-Prozesse ..." \
       "[!] Abort signal received - stopping active backup processes ..."
@@ -5147,7 +5199,8 @@ pve_quiesce_start() {
 
 pve_quiesce_end() {
   disarm_quiesce_watchdog
-  set_status "$(status_msg "BACKUP: VMs/CTs werden fortgesetzt..." "BACKUP: Resuming VMs/CTs...")"
+  # Der EXIT-Trap läuft nach dem Endstatus. Diesen auch bei Fehlern bewahren.
+  msg "BACKUP: VMs/CTs werden fortgesetzt..." "BACKUP: Resuming VMs/CTs..."
   if has_cmd qm; then
     for vm in "${FROZEN_QM[@]:-}"; do
       [[ -n "$vm" ]] || continue
@@ -5166,9 +5219,6 @@ pve_quiesce_end() {
       msg "  - CT $ct: unfreeze" "  - CT $ct: unfreeze"
       pct unfreeze "$ct" >/dev/null 2>&1 || true
     done
-  fi
-  if [[ "${ABORT_REQUESTED:-false}" == "true" ]]; then
-    set_status "$(status_msg "GESTOPPT: Manuell abgebrochen" "STOPPED: Aborted manually")"
   fi
 }
 
@@ -5254,8 +5304,6 @@ pve_quiesce_end() {
     ln -sfn "$(basename "$FINAL_FILE")"         "${BACKUP_DIR}/LATEST_OK"
     ln -sfn "$(basename "$FINAL_FILE").sha256"  "${BACKUP_DIR}/LATEST_OK.sha256"
     ln -sfn "${IMG_PREFIX}.sfdisk"              "${BACKUP_DIR}/LATEST_OK.sfdisk"
-    set_status "$(status_msg "BACKUP: Erfolgreich abgeschlossen - $(basename "$FINAL_FILE")" "BACKUP: Completed successfully - $(basename "$FINAL_FILE")")"
-    msg "✅ Backup erfolgreich abgeschlossen" "✅ Backup completed successfully"
   else
     set_status "$(status_msg "FEHLER: Checksum-Verify fehlgeschlagen" "ERROR: Checksum verify failed")"
     msg "❌ Backup fehlgeschlagen: Checksum-Verify" "❌ Backup failed: checksum verify"
@@ -5274,6 +5322,8 @@ pve_quiesce_end() {
     remove_backups_with_metadata_worker "${ALL[@]:$KEEP}"
   fi
 
+  set_status "$(status_msg "BACKUP: Erfolgreich abgeschlossen - $(basename "$FINAL_FILE")" "BACKUP: Completed successfully - $(basename "$FINAL_FILE")")"
+  msg "✅ Backup erfolgreich abgeschlossen" "✅ Backup completed successfully"
   echo "=========================================="
   echo "Backup Worker Ende: $(date '+%Y-%m-%d %H:%M:%S')"
   echo "=========================================="
@@ -5395,8 +5445,8 @@ do_backup() {
   if is_running; then
     echo ""
     msg "✓ Backup läuft!" "✓ Backup is running!"
-    msg "  Verwende Menüpunkt 'Progress' oder '$0 status' um den Fortschritt zu sehen." \
-        "  Use 'Progress' in the menu or '$0 status' to watch progress."
+    msg "  Verwende Menüpunkt 'Status / Fortschritt' oder '$0 status' um den Fortschritt zu sehen." \
+        "  Use 'Status / progress' in the menu or '$0 status' to watch progress."
     msg "  Aktueller Status: $(get_status)" "  Current status: $(get_status)"
   else
     echo ""

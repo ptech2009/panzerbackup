@@ -122,7 +122,15 @@ pve_monitor_stop(){ :; }
 pve_release_all_guests(){ :; }
 pve_watchdog_disarm(){ :; }
 pve_snap_cleanup_run(){ sleep 1.5; touch "$RUN_DIR/finished"; }
-pve_dr_write_bundle(){ touch "$PB_PART"; sleep 20; }
+pve_dr_write_bundle(){
+  touch "$PB_PART"
+  if [[ "${TEST_MONITOR:-}" == yes ]]; then
+    PB_ABORT_FILE="$RUN_DIR/mock.abort"
+    status_msg 'Speicherpool zu voll (92 %)' 'Storage pool too full (92 %)' > "$PB_ABORT_FILE"
+    kill -TERM "$$"
+  fi
+  sleep 20
+}
 pve_dr_backup_run || exit 1
 EOF
 ASK(){ return 0; }
@@ -147,3 +155,13 @@ for mode in raw pve; do
   if [[ "$mode" == pve ]]; then [[ -e "$RUN_DIR/finished" ]]; fi
   echo "PASS $mode stop removes partial files and waits for cleanup"
 done
+
+# Der Speicherwächter beendet den Worker per TERM. Beide Übersetzungen müssen
+# erhalten bleiben und die Teildatei muss auch in diesem Fall verschwinden.
+mv "$RUN_DIR/finished" "$RUN_DIR/finished-stop"
+rc=0
+TEST_TARGET="$FINAL_FILE" TEST_MONITOR=yes bash "$work/pve-worker" > "$work/monitor.log" 2>&1 || rc=$?
+[[ "$rc" == 143 && -e "$RUN_DIR/finished" && ! -e "$TEMP_FILE" ]]
+[[ "$(LANG_CHOICE=de get_status)" == 'FEHLER: Sicherung abgebrochen: Speicherpool zu voll (92 %)' ]]
+[[ "$(LANG_CHOICE=en get_status)" == 'ERROR: Backup aborted: Storage pool too full (92 %)' ]]
+echo "PASS PVE monitor abort and cleanup in both languages"

@@ -523,6 +523,37 @@ assert_ok  "Alias guest-fsfreeze=0 wird erkannt"       wff 4
 assert_nok "freeze-fs=1 ist kein Abschalten"           wff 5
 assert_nok "Teilstring in einem anderen Wert täuscht nicht" wff 7
 assert_ok  "Leerzeichen in der agent-Zeile stören nicht" wff 6
+
+# RAW-Worker einschließlich Aufbewahrung und EXIT-Trap, mit regulären Dateien.
+# Die Gastwerkzeuge melden keine Gäste, alle Gerätezugriffe sind nachgebildet.
+RW="$WORK/raw"; mkdir -p "$RW"
+printf '#!/bin/bash\nexit 0\n' > "$WB/pct"
+cp "$WB/pct" "$WB/sfdisk"; cp "$WB/pct" "$WB/sync"
+printf '#!/bin/bash\nshift 2\nexec "$@"\n' > "$WB/systemd-inhibit"
+chmod +x "$WB"/{pct,sfdisk,sync,systemd-inhibit}
+printf 'Testdisk\n' > "$RW/source"
+old="$RW/panzer_test_2026-01-01_00-00-00"
+foreign="$RW/panzer_other_2026-01-01_00-00-00.img.zst"
+touch -d yesterday "$old.img.zst" "$old.img.zst.sha256" "$old.sfdisk" "$foreign"
+raw_worker() {
+  local prefix="panzer_test_2026-01-02_00-00-${2:-00}"
+  env -i PATH="$WB:/usr/bin:/bin" LANG_CHOICE=de DISK="$1" BACKUP_DIR="$RW" IMG_PREFIX="$prefix" \
+    FINAL_FILE="$RW/$prefix.img.zst" TEMP_FILE="$RW/test.part" TEMP_SHA="$RW/test.sha256.part" \
+    USE_COMPRESS=true ENCRYPT_MODE=off ZSTD_LEVEL=1 KEEP=1 POST_ACTION=none \
+    STATUS_FILE="$RW/status" PID_FILE="$RW/pid" LOG_FILE="$RW/log" \
+    PVE_QUIESCE_MODE=freeze PVE_QUIESCE_MAX_SEC=120 QUIESCE_WATCHDOG_PID_FILE="$RW/watchdog" \
+    bash "$WORK/worker-full.sh"
+}
+assert_ok "RAW-Worker mit Testdatei" raw_worker "$RW/source"
+assert_eq "Erfolg bleibt nach Aufräumen und Gastfreigabe in beiden Sprachen stehen" \
+  "$(cat "$RW/status")" $'BACKUP: Erfolgreich abgeschlossen - panzer_test_2026-01-02_00-00-00.img.zst\tBACKUP: Completed successfully - panzer_test_2026-01-02_00-00-00.img.zst'
+assert_nok "altes RAW-Abbild entfernt" test -e "$old.img.zst"
+assert_nok "alte Prüfsumme entfernt" test -e "$old.img.zst.sha256"
+assert_nok "alte Partitionstabelle entfernt" test -e "$old.sfdisk"
+assert_ok "andere Serie unberührt" test -f "$foreign"
+assert_ok "aktuelle Sicherung erreichbar" test -f "$RW/LATEST_OK"
+assert_nok "fehlende Testquelle ist ein Fehler" raw_worker "$RW/missing" 01
+assert_grep "Fehler bleibt nach Gastfreigabe sichtbar" "$(cat "$RW/status")" '^FEHLER: .*ERROR: Backup stream failed'
 fi
 
 # ==============================================================================
@@ -905,6 +936,40 @@ assert_eq "alte Statusdatei bleibt auf Deutsch deutsch" \
   "$(st de 'BACKUP: Schreibe Sicherungsdatei...')" "BACKUP: Schreibe Sicherungsdatei..."
 assert_eq "Unbekanntes wird unverändert durchgereicht" \
   "$(st en 'BACKUP: Etwas ganz Neues')" "BACKUP: Etwas ganz Neues"
+
+assert_eq "alte englische PVE-Statusdatei auf Deutsch" \
+  "$(st de 'BACKUP: Writing backup file...')" "BACKUP: Schreibe Sicherungsdatei..."
+assert_eq "alter Snapshot-Fehler behält Gast-ID" \
+  "$(st de 'ERROR: Snapshot for qemu/123 failed.')" 'FEHLER: Snapshot für qemu/123 fehlgeschlagen.'
+assert_eq "alte Gastmeldung behält VM-ID und Einstellung" \
+  "$(st en 'FEHLER: VM 42 darf nicht angehalten werden (freeze-fs=0) und ein Herunterfahren wurde nicht erlaubt.')" \
+  'ERROR: VM 42 must not be paused (freeze-fs=0) and shutdown was not permitted.'
+assert_eq "alter Schreibfehler behält den Rückgabewert" \
+  "$(st de 'ERROR: Writing the backup file failed (RC=17).')" 'FEHLER: Schreiben der Sicherungsdatei fehlgeschlagen (RC=17).'
+assert_eq "englischer Stopp auf Deutsch" \
+  "$(st de 'STOPPED: Aborted manually')" "GESTOPPT: Manuell abgebrochen"
+assert_eq "RAW-Pipeline auf Englisch" \
+  "$(st en 'BACKUP: dd | zstd | gpg läuft...')" "BACKUP: dd | zstd | gpg running..."
+assert_eq "Restore auf Deutsch" "$(st de 'RESTORE: Writing boot area (3)...')" "RESTORE: Schreibe Startbereich (3)..."
+assert_eq "Restore auf Englisch" "$(st en 'RESTORE: Mit Warnungen abgeschlossen')" "RESTORE: Completed with warnings"
+assert_eq "Dateiname bleibt beim Übersetzen unangetastet" \
+  "$(st de 'RESTORE: Using Backup running.img')" 'RESTORE: Verwende Backup running.img'
+assert_eq "gemischtsprachiger Abbruchgrund aus 3.0.10" \
+  "$(st en $'FEHLER: Abbruch: Speicherpool zu voll (96 %)\tERROR: Aborted: Speicherpool zu voll (96 %)')" \
+  'ERROR: Backup aborted: Storage pool too full (96 %)'
+
+extract_section "$SCRIPT" 'get_status() {' '}' >> "$WORK/st.sh"
+extract_section "$SCRIPT" 'get_status_formatted() {' '}' >> "$WORK/st.sh"
+formatted_status() {
+  ( source "$WORK/st.sh"; STATUS_FILE="$WORK/status"; LANG_CHOICE="$1"
+    R=red G=green Y=yellow NC=end get_status_formatted )
+}
+printf '%s\t%s\n' 'BACKUP: Erfolgreich abgeschlossen - ERROR.img' 'BACKUP: Completed successfully - ERROR.img' > "$WORK/status"
+assert_eq "grüner Endstatus auf Englisch" "$(formatted_status en)" 'greenBACKUP: Completed successfully - ERROR.imgend'
+assert_eq "grüner Endstatus auf Deutsch" "$(formatted_status de)" 'greenBACKUP: Erfolgreich abgeschlossen - ERROR.imgend'
+printf '%s\t%s\n' 'GESTOPPT: Manuell abgebrochen' 'STOPPED: Aborted manually' > "$WORK/status"
+assert_eq "roter Stopp auf Englisch" "$(formatted_status en)" 'redSTOPPED: Aborted manuallyend'
+assert_eq "roter Stopp auf Deutsch" "$(formatted_status de)" 'redGESTOPPT: Manuell abgebrochenend'
 
 # Einsprachig aufgerufen bleibt der Text in beiden Hälften gleich.
 one="$( ( source "$WORK/st.sh"; status_msg "nur eins" ) )"

@@ -14,7 +14,7 @@ Systemdisk defekt  →  neue Disk  →  Live-USB booten  →  Backup wiederherst
                    →  Datei wählen  →  Zieldisk wählen  →  Proxmox bootet wieder
 ```
 
-> **Version 3.0.10 · Hinweis zu PVE-DR-Sicherungen vor Version 3.0.7**
+> **Version 3.0.11 · Hinweis zu PVE-DR-Sicherungen vor Version 3.0.7**
 >
 > Versionen vor 3.0.7 konnten trotz gewählter GPG-Verschlüsselung eine
 > unverschlüsselte `.pzb` schreiben. Behandle betroffene Dateien als
@@ -167,6 +167,11 @@ E) Erweiterte Optionen
 U) Update prüfen und installieren
 0) Beenden
 ```
+
+Das Hauptmenü und **4** zeigen den laufenden oder letzten Status in der
+beim Öffnen gewählten Sprache. Du kannst einen auf Deutsch gestarteten
+Lauf auch auf Englisch verfolgen und umgekehrt. Die Logzeilen darunter
+bleiben im Original.
 
 Auf einem Proxmox-Host fragt „Backup erstellen" nur noch, welche Art:
 

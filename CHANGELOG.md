@@ -2,6 +2,12 @@
 
 All notable changes to this project are documented here.
 
+## v3.0.11 - 2026-12-29
+
+- Show Proxmox storage monitor abort reasons in the selected language. Recognize more single-language backup and restore messages from older versions and preserve filenames.
+- Display successful jobs in green and stopped jobs in red in both German and English.
+- Keep the final RAW backup result visible after old backups are removed and Proxmox guests resume.
+
 ## v3.0.10 - 2026-12-29
 
 - See the script version at the main menu prompt and a link when a newer stable GitHub release is available. Set `CHECK_UPDATES=no` to skip automatic checks. CLI and backup workers stay offline for updates.
