@@ -14,7 +14,7 @@ Systemdisk defekt  →  neue Disk  →  Live-USB booten  →  Backup wiederherst
                    →  Datei wählen  →  Zieldisk wählen  →  Proxmox bootet wieder
 ```
 
-> **Version 3.0.11 · Hinweis zu PVE-DR-Sicherungen vor Version 3.0.7**
+> **Version 3.1.0 · Hinweis zu PVE-DR-Sicherungen vor Version 3.0.7**
 >
 > Versionen vor 3.0.7 konnten trotz gewählter GPG-Verschlüsselung eine
 > unverschlüsselte `.pzb` schreiben. Behandle betroffene Dateien als
@@ -249,6 +249,78 @@ Bei PVE-DR liest Panzerbackup vor dem ersten Schreibzugriff den vollständigen
 Datenstrom und prüft Prüfsummen, Volume-Namen und Größen. Plane dafür einen
 zusätzlichen Lesedurchlauf ein.
 
+### RAW auf eine andere Disk zurückspielen
+
+Die Dateigröße eines komprimierten Backups sagt wenig über die benötigte
+Zielgröße aus. Panzerbackup zeigt die Kapazität und den Bedarf in Bytes an.
+Die passende `.sfdisk` liefert eine Untergrenze. Reicht das Ziel schon dafür
+nicht aus, endet der normale Restore vor Passwortabfrage und Schreibfreigabe.
+Ansonsten prüft Panzerbackup die `.sha256` und ermittelt die genaue Größe.
+Bei zstd oder GPG liest es dafür den gesamten entschlüsselten und entpackten
+Datenstrom. Das kann Stunden dauern. Bei einer einfachen `.img` genügt die
+Dateilänge für den Größenvergleich.
+
+```bash
+# Eine handelsübliche 1-TB-Disk simulieren, ohne sie anzuschließen
+sudo ./panzerbackup.sh restore --select-backup --dry-run --target-bytes 1000000000000
+
+# Tatsächliche Kapazität und Verfügbarkeit eines konkreten Ziels prüfen
+sudo ./panzerbackup.sh restore --select-backup --dry-run --target /dev/sdX
+```
+
+Ohne Terminal und ohne Ziel prüft der normale RAW-Dry-Run nur das Abbild.
+Für einen echten Restore wird das Ziel nach der Bestätigung erneut geprüft.
+Ersetze `/dev/sdX` immer durch die geprüfte, inaktive **ganze Disk**.
+
+### Kleinere RAW-Zieldisk
+
+Die experimentelle Option `--fit` steht auch unter **Erweiterte Optionen → 8**. Sie ist für
+Linux-Systeme mit GPT, 512 Byte pro logischem Sektor, UEFI x64 und ext4
+gedacht. Sie wird nie automatisch aktiviert.
+
+```bash
+# Vorhandenes, vertrauenswürdiges Arbeitsverzeichnis auf einem separaten Medium
+sudo ./panzerbackup.sh restore --select-backup --dry-run \
+  --target-bytes 1000000000000 --fit /mnt/arbeit
+
+# Erst nach erfolgreichem Test mit der echten Zieldisk wiederholen
+sudo ./panzerbackup.sh restore --select-backup --target /dev/sdX --fit /mnt/arbeit
+```
+
+**Auch der Dry-Run legt eine GPG-entschlüsselte Arbeitskopie an.** Verwende
+dafür ein geschütztes, möglichst verschlüsseltes Linux-Dateisystem mit Platz
+für das entpackte Abbild und Änderungen. Nullbereiche sparen je nach
+Dateisystem Platz. Beim Entpacken bricht Panzerbackup unter 1 GiB freiem
+Platz ab. Es löscht die Kopie am Ende. Prüfe nach einem Stromausfall oder
+erzwungenen Prozessende, ob ein Verzeichnis `.panzer-fit.*` zurückgeblieben
+ist. Löschen ist keine sichere Datenvernichtung.
+
+- Das Skript benötigt zusätzlich `python3-guestfs` mit funktionierender
+  libguestfs-VM, `fdisk` und `gdisk`. Plane RAM für eine 2-GiB-VM ein.
+  GPG und LUKS haben getrennte Passwörter. Alternativ zur Eingabe dienen
+  `--passfile` für GPG und `--luks-passfile` für LUKS.
+- Die GPT-Partitionen müssen in physischer Reihenfolge ab 1 durchnummeriert
+  sein. Vor der letzten Partition sind genau eine EFI-Systempartition
+  und optional ext4 oder Swap möglich. Nur die letzte Partition kann
+  kleiner werden. Sie darf ext4 oder ein einfaches LVM mit einem PV
+  enthalten, jeweils optional in LUKS.
+- Bei LVM bleiben Swap und die übrigen Volumes gleich groß. Ein einzelnes
+  ext4-Volume mit dem meisten freien Platz muss die Verkleinerung tragen
+  können. Bleiben belegte Extents am Ende des PV, stoppt der Vorgang.
+  Thin-Pools, Snapshots, RAID, XFS und Btrfs werden hier nicht unterstützt.
+- Panzerbackup prüft die Belegung, verkleinert ext4 innerhalb der Kopie
+  und versetzt die zweite GPT ans neue Diskende. Dadurch bleiben Dateien,
+  Rechte, Hardlinks, erweiterte Attribute und UUIDs erhalten. Fehlt der
+  UEFI-Startpfad `EFI/BOOT/BOOTX64.EFI`, kann das Skript ihn aus einem
+  eindeutigen Ubuntu-, Mint- oder Debian-GRUB ergänzen. Es ändert keine
+  Firmware-Einträge.
+- Erst nach erneutem Öffnen und Prüfen der verkleinerten Kopie bietet
+  Panzerbackup das Überschreiben des Ziels an. Bei einem Fehler bleibt das
+  Ziel bis dahin unverändert. Starte die wiederhergestellte Disk zunächst
+  ohne das Original, damit keine doppelten UUIDs vorhanden sind. Prüfe den
+  Systemstart und deine Daten. Ein erfolgreicher Dry-Run ersetzt diesen Test
+  nicht.
+
 ### Platz für ein neues Backup
 
 Die Bereinigung startet erst beim Erstellen einer Sicherung. Einhängen,
@@ -351,6 +423,8 @@ echter Restore-Test.
 ./tests/run-tests.sh startup      # Start, Einhängen und Abbruch mit Strg+C
 ./tests/run-tests.sh space        # Platzbedarf, Bereinigung und Rückfragen
 bash tests/restore-safety.sh      # Verschlüsselung, Restore und Stopp der Worker
+bash tests/raw-restore.sh         # RAW-Größenprüfung, Formate und Abbrüche
+bash tests/raw-fit.sh             # optional mit python3-guestfs, gdisk und fdisk
 ./tests/run-tests.sh container    # einzelne Gruppe
 sudo ./tests/requires-root/lvm-thin.sh   # echte LVM-/Thin-Pool-Tests auf Loop-Geräten
 ```
@@ -372,7 +446,8 @@ sparsame Zurückschreiben einen Thin-Pool nicht vollständig belegt.
   wird der jeweils aktuelle Stand jedes Gastes. Beim ersten Start räumt ein
   einmaliger Dienst die verwaisten Verweise mit Proxmox' eigenen Mitteln auf.
 - Die Zieldisk muss mindestens so groß sein wie die ursprüngliche. Zusätzlicher
-  Platz bleibt zunächst ungenutzt.
+  Platz bleibt zunächst ungenutzt. Für geeignete RAW-Abbilder gibt es die
+  experimentelle Ausnahme `--fit`.
 - Ein Thin-Volume wird in voller logischer Größe **gelesen**. Nicht belegte
   Blöcke liefern Nullen und komprimieren auf fast nichts — die Sicherungsdatei
   bleibt klein, die Lesezeit richtet sich aber nach der logischen Größe.

@@ -2,6 +2,14 @@
 
 All notable changes to this project are documented here.
 
+## v3.1.0 - 2027-01-01
+
+- RAW restore now compares the decoded image size with the target before asking to overwrite it. A matching `.sfdisk` can reject undersized disks immediately. Compressed or encrypted streams are counted in full when needed. The check also runs during dry runs.
+- Simulate a 1 TB disk without connecting it using `restore --select-backup --dry-run --target-bytes 1000000000000`. Use `--target /dev/sdX` to check a real offline disk.
+- **Experimental smaller-disk restore** via `--fit DIR` or Advanced Options → 8. Supports selected GPT/UEFI x64 Linux layouts with a final ext4 filesystem, optional LUKS and simple single-PV LVM. The working image is resized and checked before any target write. Unsupported layouts fail closed.
+- **Even a fit dry run creates a temporary decoded image.** Use a trusted, preferably encrypted work volume with sufficient space. See the [restore instructions](https://github.com/ptech2009/panzerbackup/blob/v3.1.0/README.md#kleinere-raw-zieldisk) for limits and requirements.
+- Backup creation, file formats and the PVE-DR restore procedure are unchanged.
+
 ## v3.0.11 - 2026-12-29
 
 - Show Proxmox storage monitor abort reasons in the selected language. Recognize more single-language backup and restore messages from older versions and preserve filenames.

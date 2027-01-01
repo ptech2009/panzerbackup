@@ -560,6 +560,7 @@ fi
 if want tools; then
 echo; echo "== Fehlende Werkzeuge nachinstallieren =="
 extract_section "$SCRIPT" 'pkg_for_cmd() {' '}'  > "$WORK/tools.sh"
+extract_section "$SCRIPT" 'tool_available() {' '}' >> "$WORK/tools.sh"
 extract_section "$SCRIPT" 'ensure_tools() {' '}' >> "$WORK/tools.sh"
 
 TB="$WORK/tbin"; mkdir -p "$TB"
@@ -597,6 +598,9 @@ run_tools() { # $1=marker  Rest: Kommandos
 assert_eq "lvcreate gehört zu lvm2"   "$(bash -c "source '$WORK/tools.sh'; pkg_for_cmd lvcreate")" "lvm2"
 assert_eq "gpg gehört zu gnupg"       "$(bash -c "source '$WORK/tools.sh'; pkg_for_cmd gpg")"      "gnupg"
 assert_eq "partprobe gehört zu parted" "$(bash -c "source '$WORK/tools.sh'; pkg_for_cmd partprobe")" "parted"
+assert_eq "sgdisk gehört zu gdisk" "$(bash -c "source '$WORK/tools.sh'; pkg_for_cmd sgdisk")" "gdisk"
+assert_eq "sfdisk gehört zu fdisk" "$(bash -c "source '$WORK/tools.sh'; pkg_for_cmd sfdisk")" "fdisk"
+assert_eq "Python-Modul für --fit" "$(bash -c "source '$WORK/tools.sh'; pkg_for_cmd python3-guestfs")" "python3-guestfs"
 assert_eq "Unbekanntes bleibt leer"   "$(bash -c "source '$WORK/tools.sh'; pkg_for_cmd wurstbrot")" ""
 
 # Nichts fehlt: kein apt, kein Ton.

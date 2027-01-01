@@ -68,13 +68,11 @@ echo 'PASS host and guest restored from the same stream'
   ASK(){ return 0; }
   run_inhibited(){ return 23; }
   post_action_maybe(){ touch "$work/unexpected"; }
-  sed -n '/^do_restore()/,/^}/p' "$script" | sed 's/-b "$restore_disk"/-f "$restore_disk"/g' > "$work/raw"
-  # shellcheck disable=SC1090
-  source "$work/raw"
+  raw_target_info(){ echo "1024 512 1"; }
   TARGET_DISK="$work/target"
   touch "$TARGET_DISK"
   RESTORE_CANDIDATE_OVERRIDE="$BACKUP_DIR/demo.img.zst"
-  (cd "$BACKUP_DIR" && echo data > demo.img.zst && sha256sum demo.img.zst > demo.img.zst.sha256)
+  (cd "$BACKUP_DIR" && echo data | zstd -q > demo.img.zst && sha256sum demo.img.zst > demo.img.zst.sha256)
   rc=0
   do_restore >/dev/null || rc=$?
   [[ $rc == 23 && ! -e "$work/unexpected" ]]

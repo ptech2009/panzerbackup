@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-VERSION="3.0.11"
+VERSION="3.1.0"
 
 # =====[ Sane defaults for env -i + set -u ]===================================
 : "${LC_ALL:=C}"; export LC_ALL
@@ -850,7 +850,10 @@ ensure_zstd_if_needed() {
 pkg_for_cmd() {
   case "${1:?}" in
     pvcreate|vgcreate|vgchange|lvcreate|lvremove|lvchange|lvconvert|lvs|vgs|pvs) echo lvm2 ;;
-    sfdisk|blkid|blockdev|lsblk|findmnt|mkswap|partx|mount) echo util-linux ;;
+    sfdisk)                   echo fdisk ;;
+    blkid|blockdev|lsblk|findmnt|mkswap|partx|mount) echo util-linux ;;
+    sgdisk)                   echo gdisk ;;
+    python3-guestfs)          echo python3-guestfs ;;
     partprobe)                echo parted ;;
     zstd)                     echo zstd ;;
     gpg)                      echo gnupg ;;
@@ -859,11 +862,19 @@ pkg_for_cmd() {
   esac
 }
 
+tool_available() {
+  if [[ "$1" == python3-guestfs ]]; then
+    /usr/bin/python3 -I -c 'import guestfs' 2>/dev/null
+  else
+    has_cmd "$1"
+  fi
+}
+
 # Nimmt Kommandonamen entgegen. Fehlt keines, kehrt sie sofort zurück - der
 # Normalfall auf einem Proxmox-Host kostet also nichts.
 ensure_tools() {
   local c p absent=() pkgs=() still=() manual
-  for c in "$@"; do has_cmd "$c" || absent+=("$c"); done
+  for c in "$@"; do tool_available "$c" || absent+=("$c"); done
   (( ${#absent[@]} )) || return 0
 
   for c in ${absent[@]+"${absent[@]}"}; do
@@ -898,7 +909,7 @@ ensure_tools() {
   DEBIAN_FRONTEND=noninteractive apt-get update -y >/dev/null 2>&1 || true
   DEBIAN_FRONTEND=noninteractive apt-get install -y ${pkgs[@]+"${pkgs[@]}"} >/dev/null 2>&1 || true
 
-  for c in ${absent[@]+"${absent[@]}"}; do has_cmd "$c" || still+=("$c"); done
+  for c in ${absent[@]+"${absent[@]}"}; do tool_available "$c" || still+=("$c"); done
   if (( ${#still[@]} )); then
     die "Die Einrichtung ist fehlgeschlagen, es fehlt weiterhin: ${still[*]}. Besteht eine Internetverbindung? Von Hand: $manual" \
         "Setup failed, still absent: ${still[*]}. Is there an internet connection? By hand: $manual"
@@ -1492,6 +1503,9 @@ fi
 POST_ACTION_PRESET=""
 TARGET_DISK=""
 RESTORE_DRY_RUN=""
+RESTORE_TARGET_BYTES=""
+RESTORE_FIT_DIR=""
+RESTORE_LUKS_FILE=""
 SELECT_DISK=""
 ENCRYPT_PASSPHRASE=""
 
@@ -1588,7 +1602,16 @@ parse_restore_flags() {
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --dry-run) RESTORE_DRY_RUN="--dry-run"; shift ;;
-      --target) TARGET_DISK="$2"; shift 2 ;;
+      --target-bytes)
+        raw_bytes "${2:-}" || die "Ungültige Zielgröße in Bytes." "Invalid target size in bytes."
+        RESTORE_TARGET_BYTES="$2"; shift 2 ;;
+      --fit)
+        [[ -d "${2:-}" ]] || die "--fit benötigt ein Arbeitsverzeichnis." "--fit requires a working directory."
+        RESTORE_FIT_DIR="$2"; shift 2 ;;
+      --luks-passfile)
+        [[ -s "${2:-}" && -f "$2" && -r "$2" ]] || die "LUKS-Passwortdatei fehlt." "Missing LUKS passphrase file."
+        RESTORE_LUKS_FILE="$2"; shift 2 ;;
+      --target) TARGET_DISK="${2:?}"; shift 2 ;;
       --select-disk) SELECT_DISK="true"; shift ;;
       --post) POST_ACTION="${2:-none}"; POST_ACTION_PRESET="1"; shift 2 ;;
       --passfile) ENCRYPT_PASSPHRASE="$(<"$2")"; shift 2 ;;
@@ -1597,6 +1620,12 @@ parse_restore_flags() {
       *) die "Unbekannte Restore-Option: $1" "Unknown restore option: $1" ;;
     esac
   done
+  if [[ -n "$RESTORE_TARGET_BYTES" && ( -z "$RESTORE_DRY_RUN" || -n "$TARGET_DISK$SELECT_DISK" ) ]]; then
+    die "--target-bytes nur für --dry-run ohne Zieldisk." "--target-bytes requires --dry-run without a target disk."
+  fi
+  if [[ -n "$RESTORE_LUKS_FILE" && -z "$RESTORE_FIT_DIR" ]]; then
+    die "--luks-passfile nur mit --fit." "--luks-passfile requires --fit."
+  fi
   printf '%s\0' "$@"
 }
 
@@ -4904,6 +4933,11 @@ restore_dispatch() {
   [[ -n "${cand:-}" && -f "$cand" ]] || die "Keine gültige Sicherung gefunden" "No valid backup found"
   kind="$(restore_detect_format "$cand" || true)"
   msg "[✓] Gewählt: $(basename "$cand")" "[✓] Selected: $(basename "$cand")"
+  if [[ "$kind" != raw && -n "$RESTORE_FIT_DIR$RESTORE_TARGET_BYTES" ]]; then
+    msg "[!] --fit und --target-bytes sind nur für RAW-Abbilder verfügbar." \
+        "[!] --fit and --target-bytes are only available for RAW images." >&2
+    return 1
+  fi
   case "$kind" in
     pve-dr) local rc=0; restore_pve_dr "$cand" || rc=$?; clear_passphrase_file; return "$rc" ;;
     raw)    RESTORE_CANDIDATE_OVERRIDE="$cand"; do_restore ;;
@@ -4958,7 +4992,7 @@ do_backup_background() {
 #!/usr/bin/env bash
 set -euo pipefail
 
-VERSION="3.0.11"
+VERSION="3.1.0"
 set -E
 trap 'rc=$?; set_status "$(status_msg "FEHLER: Backup abgebrochen (RC=$rc)" "ERROR: Backup aborted (RC=$rc)")"; echo "ERROR (Backup Worker) line $LINENO: $BASH_COMMAND (RC=$rc)"; exit $rc' ERR
 
@@ -5479,123 +5513,481 @@ do_verify() {
 }
 
 # =====================[ Restore ]=============================================
-do_restore() {
-  ensure_tools dd sha256sum lsblk mount chroot
-  local restore_disk="" dry_no_target=0
-  if [[ -n "${TARGET_DISK:-}" ]]; then
-    restore_disk="$TARGET_DISK"; [[ -b "$restore_disk" ]] || die "Angegebene Ziel-Disk nicht gefunden: $restore_disk" "Target disk not found: $restore_disk"
-  elif [[ "$RESTORE_DRY_RUN" == "--dry-run" ]] && ! have_tty; then
-    dry_no_target=1; restore_disk=""
-  elif [[ "${SELECT_DISK:-}" == "true" || "$LIVE_ENV" -eq 1 || -z "$restore_disk" ]]; then
-    restore_disk="$(select_target_disk "${RUNNING_SYSTEM_DISK:-}")"
+# Only the disposable image enters libguestfs. No host loop devices, VG
+# activation, mounts or execution of the restored system's binaries.
+raw_fit_init() {
+  local dir free
+  ensure_tools python3-guestfs sfdisk sgdisk
+  # Mint live USBs can keep the running kernel under casper instead of /boot.
+  local release
+  release="$(uname -r)" || return 1
+  if [[ "$LIVE_ENV" == 1 && -z "${SUPERMIN_KERNEL:-}" && ! -r "/boot/vmlinuz-$release" &&
+        -r /cdrom/casper/vmlinuz && -d "/lib/modules/$release" ]]; then
+    export SUPERMIN_KERNEL=/cdrom/casper/vmlinuz SUPERMIN_KERNEL_VERSION="$release" SUPERMIN_MODULES="/lib/modules/$release"
   fi
-  if (( dry_no_target == 0 )); then
-    restore_disk="$(validate_restore_target "$restore_disk")" ||
-      die "Ungültiges, aktives oder geschütztes Restore-Ziel." "Invalid, active or protected restore target."
-  fi
+  dir="$(realpath -e -- "$RESTORE_FIT_DIR")" && [[ -d "$dir" ]] || return 1
+  free="$(df -PB1 -- "$dir" | awk 'NR==2 {print $4}')" && raw_bytes "$free" || return 1
+  msg "[!] Temporäres, GPG-entschlüsseltes Abbild in $dir. Frei: $(raw_size "$free")." \
+      "[!] Temporary GPG-decoded image in $dir. Free: $(raw_size "$free")."
+  (( free >= 1073741824 )) || {
+    msg "[!] Arbeitsbereich unter 1 GiB frei." "[!] Less than 1 GiB free in the working directory." >&2; return 1; }
+  stage="$(mktemp -d -- "$dir/.panzer-fit.XXXXXXXX")" || return 1
+  [[ "$(stat -c '%u:%a' -- "$stage")" == "$EUID:700" ]] || {
+    msg "[!] Arbeitsverzeichnis nicht privat." "[!] Working directory is not private." >&2; return 1; }
+}
 
-  clear_status_for_new_run
-  mark_run_started
-  set_status "$(status_msg "RESTORE: Initialisiere..." "RESTORE: Initializing...")"
+# Leave headroom on the work filesystem when materializing an unknown size.
+# A sparse file still reads back as a complete stream (including zero blocks).
+raw_fit_stage() {
+  /usr/bin/python3 -I -c '
+import os, sys, time
+chunk = 1024**2
+zero = bytes(chunk)
+last = time.monotonic()
+with open(sys.argv[1], "xb") as out:
+    while True:
+        if out.tell() % (64 * chunk) == 0:
+            fs = os.fstatvfs(out.fileno())
+            if fs.f_bavail * fs.f_frsize < 1024**3:
+                sys.exit("Arbeitsbereich unter 1 GiB frei." if sys.argv[2] == "de"
+                         else "Less than 1 GiB free in the working directory.")
+            if time.monotonic() - last >= 10:
+                print(f"RAW: {out.tell() // chunk} MiB", flush=True)
+                last = time.monotonic()
+        data = sys.stdin.buffer.read(chunk)
+        if not data:
+            break
+        if data == zero:
+            out.seek(chunk, os.SEEK_CUR)
+        else:
+            out.write(data)
+    out.truncate()
+    out.flush()
+    os.fsync(out.fileno())
+' "$1" "$LANG_CHOICE"
+}
 
-  msg "=== $(date) | Starte Restore ${RESTORE_DRY_RUN:+(Dry-Run)} auf $restore_disk ===" \
-      "=== $(date) | Starting restore ${RESTORE_DRY_RUN:+(dry-run)} to $restore_disk ==="
+raw_fit_image() {
+  /usr/bin/python3 -I -u - "$1" "$2" "$RESTORE_LUKS_FILE" "$LANG_CHOICE" <<'PYFIT'
+import getpass
+import json
+import os
+import subprocess
+import sys
+import guestfs
 
-  local CANDIDATE
-  if [[ -n "${RESTORE_CANDIDATE_OVERRIDE:-}" ]]; then
-    CANDIDATE="$RESTORE_CANDIDATE_OVERRIDE"
-  elif [[ "${SELECT_BACKUP:-}" == "true" ]]; then
-    CANDIDATE="$(select_backup_file "$BACKUP_DIR")"
-  else
-    CANDIDATE="$(find_latest_valid "$BACKUP_DIR" || true)"
-  fi
-  [[ -n "${CANDIDATE:-}" && -f "$CANDIDATE" ]] || die "Kein gültiges Backup gefunden" "No valid backup found"
-  msg "[✓] Verwende: $(basename "$CANDIDATE")" "[✓] Using: $(basename "$CANDIDATE")"
-  set_status "$(status_msg "RESTORE: Verwende $(basename "$CANDIDATE")" "RESTORE: Using $(basename "$CANDIDATE")")"
+image, size, keyfile, lang = sys.argv[1:]
+target = int(size)
+MiB = 1024**2
+esp_type = "C12A7328-F81F-11D2-BA4B-00A0C93EC93B"
+key = None
 
-  if [[ "$RESTORE_DRY_RUN" == "--dry-run" ]]; then
-    set_status "$(status_msg "RESTORE: Dry-Run abgeschlossen" "RESTORE: Dry-run completed")"
-    if [[ -n "$restore_disk" ]]; then
-      msg "[DRY-RUN] Würde $(basename "$CANDIDATE") auf $restore_disk schreiben." \
-          "[DRY-RUN] Would write $(basename "$CANDIDATE") to $restore_disk."
-    else
-      msg "[DRY-RUN] Würde $(basename "$CANDIDATE") auf eine noch zu wählende Zieldisk schreiben." \
-          "[DRY-RUN] Would write $(basename "$CANDIDATE") to a target disk yet to be chosen."
-      msg "[DRY-RUN] Es wurde nichts verändert." "[DRY-RUN] Nothing was changed."
+
+def tr(de, en):
+    return de if lang == "de" else en
+
+
+def require(ok, de, en):
+    if not ok:
+        raise ValueError(tr(de, en))
+
+
+def tool(*args, data=None):
+    return subprocess.run([*args, image], input=data, capture_output=True,
+                          text=True, check=True, env=dict(os.environ, LC_ALL="C")).stdout
+
+
+def table():
+    tool("sfdisk", "--verify")
+    result = json.loads(tool("sfdisk", "--json"))["partitiontable"]
+    require(result["label"] == "gpt" and result["sectorsize"] == 512 and
+            "No problems found" in tool("sgdisk", "-v"),
+            "Erfordert intakte GPT mit 512-Byte-Sektoren.", "Requires valid GPT with 512-byte sectors.")
+    return result
+
+
+def unlock(g, dev):
+    global key
+    if key is None:
+        if keyfile:
+            with open(keyfile, encoding="utf-8") as f:
+                key = f.readline().rstrip("\r\n")
+        else:
+            # stdin carries this program. Never fall back to echoing a secret.
+            with open("/dev/tty", "r"):
+                key = getpass.getpass(tr("LUKS-Passphrase: ", "LUKS passphrase: "))
+    require(key, "LUKS-Passphrase fehlt.", "Missing LUKS passphrase.")
+    g.cryptsetup_open(dev, key, "pbfit", crypttype="luks")
+    return "/dev/mapper/pbfit"
+
+
+def efi(g, dev, check):
+    # Keep the original loader and add the removable-media path for new firmware.
+    (g.mount_ro if check else g.mount)(dev, "/")
+    boot = "/EFI/BOOT"
+    fallback = boot + "/BOOTX64.EFI"
+    if not check and not g.exists(fallback):
+        sources = ["/EFI/" + d for d in ("ubuntu", "debian", "linuxmint")
+                   if g.is_file("/EFI/" + d + "/grubx64.efi")]
+        require(len(sources) == 1 and not g.exists(boot),
+                "Kein eindeutiger GRUB für UEFI x64.", "No unambiguous UEFI x64 GRUB loader.")
+        src = sources[0]
+        g.mkdir(boot)
+        shim = g.is_file(src + "/shimx64.efi")
+        g.cp(src + ("/shimx64.efi" if shim else "/grubx64.efi"), fallback)
+        for name in ("grubx64.efi", "mmx64.efi", "grub.cfg"):
+            if g.is_file(src + "/" + name):
+                g.cp(src + "/" + name, boot + "/" + name)
+        print(tr("UEFI-Startpfad ergänzt.", "Added UEFI fallback boot path."))
+    require(g.is_file(fallback) and g.filesize(fallback) > 0,
+            "UEFI-Startdatei fehlt.", "Missing UEFI boot file.")
+    g.umount_all()
+
+
+def ext4(g, dev, check):
+    if check:
+        g.e2fsck(dev, forceno=True)
+    else:
+        g.e2fsck(dev, correct=True)
+    stats = g.tune2fs_l(dev)
+    total = int(stats["Block count"]) * int(stats["Block size"])
+    used = total - int(stats["Free blocks"]) * int(stats["Block size"])
+    require(0 < used <= total <= g.blockdev_getsize64(dev),
+            "Ungültige ext4-Größe.", "Invalid ext4 size.")
+    print(dev, "ext4", used, "/", total, tr("Bytes belegt", "bytes used"))
+    return used, total
+
+
+def shrink(g, dev, stats, limit):
+    used, total = stats
+    if total <= limit:
+        return
+    print(dev, tr("Neue Größe", "New size"), limit, "B")
+    require(used <= limit and g.vfs_minimum_size(dev) <= limit,
+            "Zu wenig Platz für ext4.", "Not enough space for ext4.")
+    g.resize2fs_size(dev, limit)
+    require(ext4(g, dev, True)[1] <= limit, "ext4 zu groß.", "ext4 too large.")
+
+
+def lvm(g, dev, limit, check):
+    g.lvm_scan(True)
+    pvs, vgs, lvs = g.pvs_full(), g.vgs_full(), g.lvs_full()
+    require(len(pvs) == len(vgs) == 1 and vgs[0]["pv_count"] == 1 and
+            pvs[0]["pv_name"] == dev and lvs and all(
+                lv["lv_attr"].startswith("-wi-") and lv["seg_count"] == 1 for lv in lvs),
+            "Nur einfache LVM-Volumes auf einem PV.", "Only simple LVM volumes on a single PV.")
+    vg, pv = vgs[0], pvs[0]
+    extent = vg["vg_extent_size"]
+    require(extent >= MiB and pv["pv_mda_count"] == 1, "Ungeeignetes PV.", "Unsupported PV.")
+    changes, ids = [], []
+    for lv in lvs:
+        path = "/dev/" + vg["vg_name"] + "/" + lv["lv_name"]
+        kind = g.vfs_type(path)
+        ids.append((path, lv["lv_uuid"], kind, g.vfs_uuid(path)))
+        if kind == "ext4":
+            stats = ext4(g, path, check)
+            changes.append((lv["lv_size"] - stats[0], path, lv["lv_size"], stats))
+        else:
+            require(kind == "swap", "Unbekanntes LV: " + kind, "Unsupported LV: " + kind)
+            print(path, kind, lv["lv_size"], "B")
+    count = (limit - pv["pe_start"]) // extent
+    if check:
+        require(pv["pv_pe_count"] <= count, "PV zu groß.", "PV too large.")
+    else:
+        delta = (pv["pv_pe_alloc_count"] - count) * extent
+        if delta > 0:
+            # The PV resize below refuses allocated tail extents. Never force it.
+            require(changes, "Kein ext4-LV.", "No ext4 LV.")
+            _, path, old, stats = max(changes)
+            shrink(g, path, stats, old - delta)
+            g.lvresize(path, (old - delta) // MiB)
+        g.vg_activate_all(False)
+        g.pvresize_size(dev, limit)
+    return vg["vg_uuid"], pv["pv_uuid"], sorted(ids)
+
+
+def inspect_disk(parts, limit, check):
+    g = guestfs.GuestFS(python_return_dict=True)
+    try:
+        g.set_backend("direct")
+        g.set_network(False)
+        g.set_memsize(2048)
+        g.set_trace(False)
+        g.set_verbose(False)
+        g.add_drive_opts(image, format="raw", readonly=check)
+        g.launch()
+        devices = g.list_partitions()
+        require(len(devices) == len(parts), "Partitionszahl geändert.", "Partition count changed.")
+        ids = []
+        for i, (dev, part) in enumerate(zip(devices, parts)):
+            kind = g.vfs_type(dev)
+            print(dev, kind, part["size"] * 512, "B")
+            ids.append((kind, g.vfs_uuid(dev)))
+            if part["type"] == esp_type:
+                require(kind == "vfat", "Ungültige EFI-Partition.", "Invalid EFI partition.")
+                efi(g, dev, check)
+            elif i < len(parts) - 1:
+                if kind == "ext4":
+                    ext4(g, dev, check)
+                else:
+                    require(kind == "swap", "Unbekannte Partition: " + kind, "Unsupported partition: " + kind)
+            else:
+                if kind == "crypto_LUKS":
+                    mapped = unlock(g, dev)
+                    limit -= g.blockdev_getsize64(dev) - g.blockdev_getsize64(mapped)
+                    dev, kind = mapped, g.vfs_type(mapped)
+                    ids.append((kind, g.vfs_uuid(dev)))
+                    print(dev, kind)
+                require(0 < limit <= g.blockdev_getsize64(dev), "Ungültige Größe.", "Invalid size.")
+                if kind == "LVM2_member":
+                    ids.append(lvm(g, dev, limit, check))
+                else:
+                    require(kind == "ext4", "Letzte Partition nicht unterstützt: " + kind,
+                            "Unsupported last partition: " + kind)
+                    stats = ext4(g, dev, check)
+                    if not check:
+                        shrink(g, dev, stats, limit // MiB * MiB)
+        g.shutdown()
+        return ids
+    finally:
+        g.close()
+
+
+def fit():
+    before = table()
+    parts = before["partitions"]
+    require(len(parts) >= 2 and parts == sorted(parts, key=lambda p: p["start"]) and
+            [p["node"] for p in parts] == [image + str(n+1) for n in range(len(parts))] and
+            sum(p["type"] == esp_type for p in parts[:-1]) == 1 and parts[-1]["type"] != esp_type,
+            "Erfordert fortlaufende GPT-Partitionen und eine EFI-Partition vor den Daten.",
+            "Requires ordered contiguous GPT numbers and an EFI partition before the data.")
+    # Keep partition starts, UUIDs, boot files and all ext4 metadata. Reserve
+    # at least 1 MiB for the secondary GPT, even on non-MiB-aligned disks.
+    sectors = min(parts[-1]["size"], (target // MiB - 1) * 2048 - parts[-1]["start"])
+    require(sectors > 0, "Kein Platz für die letzte Partition.", "No room for the last partition.")
+    print(tr("Ziel-GPT, letzte Partition", "Target GPT, last partition"), sectors * 512, "B")
+    ids = inspect_disk(parts, sectors * 512, False)
+    tool("sfdisk", "--no-reread", "--wipe", "never", "--wipe-partitions", "never",
+         "-N", str(len(parts)), data=f"size={sectors}\n")
+    os.truncate(image, target)
+    tool("sgdisk", "-e")
+    after = table()
+    parts[-1]["size"] = sectors
+    require(before["id"] == after["id"] and parts == after["partitions"],
+            "Unerwartete GPT-Änderung.", "Unexpected GPT change.")
+    print(tr("Prüfe verkleinertes Abbild ...", "Verifying resized image ..."))
+    require(inspect_disk(parts, sectors * 512, True) == ids,
+            "Volume-IDs geändert.", "Volume IDs changed.")
+
+
+try:
+    fit()
+except subprocess.CalledProcessError as exc:
+    sys.exit(f"{exc.cmd[0]}: {exc.stderr or exc.stdout}")
+except (RuntimeError, ValueError, OSError, KeyError) as exc:
+    sys.exit(f"--fit: {exc}")
+PYFIT
+}
+
+# A dump can rule out a disk quickly. It cannot prove the length of a dd stream.
+raw_lower_bound() {
+  local dump="${1%.img*}.sfdisk"
+  [[ -f "$dump" && -r "$dump" ]] || return 0
+  LC_ALL=C awk '
+    /^unit: sectors$/ { sectors=1 }
+    /^sector-size: [0-9]+$/ { ss=$2 }
+    /^last-lba: [0-9]+$/ { last=$2+1 }
+    /: *start= *[0-9]+, *size= *[0-9]+,/ {
+      sub(/^.*: *start= */, ""); split($0,a,","); sub(/^ *size= */, "", a[2])
+      end=a[1]+a[2]; if (end>max) max=end
+    }
+    END {
+      if (last>max) max=last
+      if (sectors && (ss==512 || ss==4096) && max>0 && max*ss<9007199254740992)
+        printf "%.0f\n", max*ss
+    }' "$dump"
+}
+
+raw_bytes() { [[ "$1" =~ ^[1-9][0-9]{0,17}$ ]]; }
+raw_size() { printf '%s (%s B)' "$(human_bytes "$1")" "$1"; }
+raw_identity() { stat -Lc '%d:%i:%s:%y:%z' -- "$1"; }
+
+raw_target_info() {
+  local disk="$1" size sector seq
+  size="$(blockdev --getsize64 "$disk")" && raw_bytes "$size" || return 1
+  sector="$(blockdev --getss "$disk")" && raw_bytes "$sector" || return 1
+  [[ "$(blockdev --getro "$disk")" == 0 ]] || return 1
+  seq="$(cat "/sys/class/block/${disk##*/}/diskseq" 2>/dev/null || stat -Lc '%t:%T:%i' "$disk")" || return 1
+  printf '%s %s %s\n' "$size" "$sector" "$seq"
+}
+
+# Use exactly the same decoder for counting, staging and writing. The passphrase
+# file is private to this restore, even when a backup worker is active.
+raw_decode() {
+  case "$1" in
+    *.img.zst.gpg|*.img.gpg)
+      gpg --batch --yes --pinentry-mode loopback --passphrase-file "$2" --decrypt -- "$1" |
+        if [[ "$1" == *.zst.gpg ]]; then zstd -dq; else cat; fi ;;
+    *.img.zst) zstd -dcq -- "$1" ;;
+    *.img) cat -- "$1" ;;
+    *) return 1 ;;
+  esac
+}
+
+raw_check_hash() {
+  local hash actual
+  # Bind verification to the selected file, even if the sidecar names another.
+  read -r hash _ < "$1.sha256" && [[ "$hash" =~ ^[a-fA-F0-9]{64}$ ]] || return 1
+  actual="$(dd if="$1" bs=4M status=progress | sha256sum)" || return 1
+  [[ "${actual%% *}" == "${hash,,}" ]]
+}
+
+raw_too_small() {
+  msg "[!] Ziel zu klein für RAW. Für ein kleineres Ziel ggf. --fit VERZEICHNIS prüfen." \
+      "[!] Target too small for RAW. Consider testing --fit DIRECTORY for a smaller disk." >&2
+  return 1
+}
+
+raw_prepare() {
+  local file="$1" available="$2" sector="$3" lower bytes original
+  original="$(raw_identity "$file")" || return 1
+  lower="$(raw_lower_bound "$file")" || return 1
+  if raw_bytes "$lower"; then
+    msg "RAW benötigt laut .sfdisk mindestens $(raw_size "$lower")." \
+        "RAW requires at least $(raw_size "$lower") according to .sfdisk."
+    if [[ "$file" != *.img && -z "$RESTORE_FIT_DIR" && -n "$available" ]] && (( lower > available )); then
+      raw_too_small; return 1
     fi
-    return 0
   fi
-
-  M "⚠️  ALLE DATEN auf $restore_disk werden überschrieben!" "⚠️  ALL DATA on $restore_disk will be overwritten!"
-  ASK "Willst du das Restore wirklich starten?" "Do you really want to start the restore?" || { set_status "$(status_msg "RESTORE: Abgebrochen" "RESTORE: Aborted")"; msg "Abbruch." "Aborted."; return 3; }
-
-  local write_rc=0
-  set_status "$(status_msg "RESTORE: Prüfe Checksumme..." "RESTORE: Verifying checksum...")"
-  ( cd "$BACKUP_DIR" && sha256sum -c "$(basename "$CANDIDATE").sha256" >/dev/null ) || die "Checksum-Verify fehlgeschlagen: $(basename "$CANDIDATE")" "Checksum verification failed: $(basename "$CANDIDATE")"
-
-  validate_restore_target "$restore_disk" >/dev/null || return 1
-  if [[ "$CANDIDATE" == *.gpg ]]; then
-    need_cmd gpg
+  if [[ "$file" == *.img ]]; then
+    bytes="$(stat -Lc %s -- "$file")" && raw_bytes "$bytes" || return 1
+    msg "RAW benötigt $(raw_size "$bytes")." "RAW requires $(raw_size "$bytes")."
+    if [[ -z "$RESTORE_FIT_DIR" && -n "$available" ]] && (( bytes > available )); then
+      raw_too_small; return 1
+    fi
+  fi
+  if [[ -n "$RESTORE_FIT_DIR" ]]; then
+    [[ -n "$available" && "$sector" == 512 && $((available % 512)) == 0 ]] || {
+      msg "[!] --fit benötigt eine Zielgröße und logische 512-Byte-Sektoren." \
+          "[!] --fit requires a target size and 512-byte logical sectors." >&2; return 1; }
+    raw_fit_init || return 1
+  fi
+  [[ "$file" != *.zst* ]] || ensure_tools zstd
+  if [[ "$file" == *.gpg ]]; then
+    ensure_tools gpg
     if [[ -z "${ENCRYPT_PASSPHRASE:-}" ]]; then
-      if [[ "$LANG_CHOICE" == "de" ]]; then
-        read -rsp "GPG-Passphrase für Restore: " ENCRYPT_PASSPHRASE; echo
-      else
-        read -rsp "GPG passphrase for restore: " ENCRYPT_PASSPHRASE; echo
-      fi
+      have_tty || { msg "GPG-Passphrase fehlt (--passfile)." "Missing GPG passphrase (--passfile)." >&2; return 1; }
+      read -rsp "$(L 'GPG-Passphrase für Restore: ' 'GPG passphrase for restore: ')" ENCRYPT_PASSPHRASE </dev/tty || return 1
+      echo
     fi
-    write_passphrase_file "$ENCRYPT_PASSPHRASE" || \
-      die "Passphrase konnte nicht sicher übergeben werden ($PASSPHRASE_FILE)" \
-          "Could not hand over the passphrase securely ($PASSPHRASE_FILE)"
+    [[ -n "$ENCRYPT_PASSPHRASE" ]] && write_passphrase_file "$ENCRYPT_PASSPHRASE" || return 1
     ENCRYPT_PASSPHRASE=""
-    trap 'clear_passphrase_file' EXIT INT TERM HUP
-    if [[ "$CANDIDATE" == *.zst.gpg ]]; then
-      msg "[*] gpg -d | zstd -d | dd …" "[*] gpg -d | zstd -d | dd …"
-      set_status "$(status_msg "RESTORE: gpg | zstd | dd läuft..." "RESTORE: gpg | zstd | dd running...")"
-      run_inhibited "Panzer-RESTORE läuft / running" \
-        bash -c '
-          set -o pipefail
-          gpg --batch --yes --decrypt --pinentry-mode loopback \
-              --passphrase-file "$3" "$1" \
-          | zstd -d -q \
-          | dd of="$2" bs=64M status=progress conv=fsync
-        ' pb-restore "$CANDIDATE" "$restore_disk" "$PASSPHRASE_FILE" || write_rc=$?
-    else
-      msg "[*] gpg -d | dd …" "[*] gpg -d | dd …"
-      set_status "$(status_msg "RESTORE: gpg | dd läuft..." "RESTORE: gpg | dd running...")"
-      run_inhibited "Panzer-RESTORE läuft / running" \
-        bash -c '
-          set -o pipefail
-          gpg --batch --yes --decrypt --pinentry-mode loopback \
-              --passphrase-file "$3" "$1" \
-          | dd of="$2" bs=64M status=progress conv=fsync
-        ' pb-restore "$CANDIDATE" "$restore_disk" "$PASSPHRASE_FILE" || write_rc=$?
-    fi
-    clear_passphrase_file
-    trap - EXIT INT TERM HUP
-  elif [[ "$CANDIDATE" == *.zst ]]; then
-    need_cmd zstd
-    msg "[*] zstd -d | dd …" "[*] zstd -d | dd …"
-    set_status "$(status_msg "RESTORE: zstd | dd läuft..." "RESTORE: zstd | dd running...")"
-    run_inhibited "Panzer-RESTORE läuft / running" \
-      bash -c '
-        set -o pipefail
-        zstd -d -q "$1" | dd of="$2" bs=64M status=progress conv=fsync
-      ' pb-restore "$CANDIDATE" "$restore_disk" || write_rc=$?
-  else
-    msg "[*] dd (roh) …" "[*] dd (raw) …"
-    set_status "$(status_msg "RESTORE: dd läuft..." "RESTORE: dd running...")"
-    run_inhibited "Panzer-RESTORE läuft / running" dd if="$CANDIDATE" of="$restore_disk" bs=64M status=progress conv=fsync || write_rc=$?
-  fi
-  if (( write_rc != 0 )); then
-    set_status "$(status_msg "FEHLER: Restore unvollständig" "ERROR: incomplete restore")"
-    msg "Schreiben fehlgeschlagen (RC=$write_rc)." "Write failed (RC=$write_rc)."
-    return "$write_rc"
   fi
 
-  set_status "$(status_msg "RESTORE: Finalisiere..." "RESTORE: Finalizing...")"
-  msg "[✓] Restore abgeschlossen." "[✓] Restore completed."
-  set_status "$(status_msg "RESTORE: Erfolgreich abgeschlossen" "RESTORE: Completed successfully")"
-  post_action_maybe "restore"
+  set_status "$(status_msg "RESTORE: Prüfe Checksumme..." "RESTORE: Verifying checksum...")"
+  msg "[*] Prüfe SHA-256 ..." "[*] Checking SHA-256 ..."
+  raw_check_hash "$file" || { msg "[!] SHA-256 fehlt oder stimmt nicht." "[!] SHA-256 missing or incorrect." >&2; return 1; }
+  set_status "$(status_msg "RESTORE: Ermittle RAW-Größe..." "RESTORE: Measuring RAW size...")"
+  if [[ -n "$RESTORE_FIT_DIR" ]]; then
+    msg "[*] Entpacke in die Arbeitskopie ..." "[*] Decoding into the working copy ..."
+    raw_decode "$file" "$PASSPHRASE_FILE" | raw_fit_stage "$stage/disk.img" || return 1
+    bytes="$(stat -c %s -- "$stage/disk.img")" || return 1
+  elif [[ "$file" != *.img ]]; then
+    msg "[*] Zähle alle entpackten Bytes. Bei großen Abbildern kann das lange dauern." \
+        "[*] Counting all decoded bytes. Large images may take a long time."
+    bytes="$(raw_decode "$file" "$PASSPHRASE_FILE" | dd bs=4M iflag=fullblock status=progress | wc -c)" || return 1
+  fi
+  raw_bytes "$bytes" && [[ "$(raw_identity "$file")" == "$original" ]] || return 1
+  [[ "$file" == *.img ]] || msg "RAW benötigt $(raw_size "$bytes")." "RAW requires $(raw_size "$bytes")."
+  if [[ -n "$lower" ]] && (( bytes < lower )); then
+    msg "[!] Abbild kürzer als die .sfdisk-Untergrenze." "[!] Image shorter than the .sfdisk lower bound." >&2; return 1
+  fi
+  if [[ -n "$RESTORE_FIT_DIR" ]]; then
+    (( bytes > available )) || {
+      msg "[!] Genug Platz. Bitte normalen RAW-Restore verwenden." "[!] Enough space. Use normal RAW restore." >&2; return 1; }
+    clear_passphrase_file
+    raw_fit_image "$stage/disk.img" "$available" || return 1
+    [[ "$(stat -c %s -- "$stage/disk.img")" == "$available" ]] || return 1
+    raw_input="$stage/disk.img"
+    raw_stamp="$(raw_identity "$raw_input")" || return 1
+  elif [[ -n "$available" ]] && (( bytes > available )); then
+    raw_too_small; return 1
+  else
+    raw_input="$file"
+    raw_stamp="$original"
+  fi
+}
+
+do_restore() {
+  # Scope traps and temporary paths to one menu invocation.
+  (
+    set -o pipefail
+    umask 077
+    ensure_tools dd sha256sum lsblk blockdev
+    local restore_disk="" info="" available="" sector=512 candidate raw_input="" raw_stamp=""
+    local stage="" run="" PASSPHRASE_FILE="" write_rc=0
+    if [[ -n "$RESTORE_TARGET_BYTES" ]]; then
+      [[ "$RESTORE_DRY_RUN" == --dry-run ]] && raw_bytes "$RESTORE_TARGET_BYTES" || return 1
+      available="$RESTORE_TARGET_BYTES"
+      msg "[DRY-RUN] Simuliertes Ziel: $(raw_size "$available")" "[DRY-RUN] Simulated target: $(raw_size "$available")"
+    elif [[ -n "$TARGET_DISK" || "$RESTORE_DRY_RUN" != "--dry-run" ]] || have_tty; then
+      restore_disk="$TARGET_DISK"
+      if [[ -z "$restore_disk" ]]; then
+        restore_disk="$(select_target_disk "${RUNNING_SYSTEM_DISK:-}")" || return 1
+      fi
+      restore_disk="$(validate_restore_target "$restore_disk")" ||
+        die "Ungültiges, aktives oder geschütztes Restore-Ziel." "Invalid, active or protected restore target."
+      info="$(raw_target_info "$restore_disk")" ||
+        die "Zielgröße unbekannt oder schreibgeschützt." "Unknown target size or read-only disk."
+      read -r available sector _ <<< "$info"
+      msg "Verfügbar auf $restore_disk: $(raw_size "$available")" "Available on $restore_disk: $(raw_size "$available")"
+    else
+      msg "[DRY-RUN] Ohne Ziel keine Kapazitätsprüfung." "[DRY-RUN] No target, capacity comparison skipped."
+    fi
+    candidate="${RESTORE_CANDIDATE_OVERRIDE:-}"
+    [[ -n "$candidate" && -f "$candidate" ]] || die "Kein gültiges Backup gefunden" "No valid backup found"
+    clear_status_for_new_run
+    mark_run_started
+    run="$(mktemp -d -- "$RUN_DIR/raw.XXXXXXXX")" || return 1
+    PASSPHRASE_FILE="$run/passphrase"
+    trap 'clear_passphrase_file; rmdir -- "$run" || true
+          if [[ -n "$stage" ]]; then rm -f -- "$stage/disk.img"; rmdir -- "$stage" || true; fi' EXIT
+    trap 'exit 130' INT TERM HUP
+    if [[ "$RESTORE_DRY_RUN" == "--dry-run" ]]; then
+      msg "[DRY-RUN] Prüfe RAW-Abbild ..." "[DRY-RUN] Checking RAW image ..."
+    fi
+    if ! raw_prepare "$candidate" "$available" "$sector"; then
+      set_status "$(status_msg "FEHLER: RAW-Prüfung fehlgeschlagen" "ERROR: RAW preflight failed")"
+      msg "[!] Prüfung fehlgeschlagen. Ziel unverändert." "[!] Preflight failed. Target unchanged." >&2
+      return 1
+    fi
+    if [[ "$RESTORE_DRY_RUN" == "--dry-run" ]]; then
+      set_status "$(status_msg "RESTORE: Dry-Run abgeschlossen" "RESTORE: Dry-run completed")"
+      msg "[DRY-RUN] Ziel unverändert." "[DRY-RUN] Target unchanged."
+      return 0
+    fi
+    M "⚠️  ALLE DATEN auf $restore_disk werden überschrieben!" "⚠️  ALL DATA on $restore_disk will be overwritten!"
+    ASK "Willst du das Restore wirklich starten?" "Do you really want to start the restore?" || {
+      set_status "$(status_msg "RESTORE: Abgebrochen" "RESTORE: Aborted")"; return 3; }
+    if [[ "$(validate_restore_target "$restore_disk")" != "$restore_disk" ||
+          "$(raw_target_info "$restore_disk")" != "$info" || "$(raw_identity "$raw_input")" != "$raw_stamp" ]]; then
+      set_status "$(status_msg "FEHLER: Quelle oder Ziel geändert" "ERROR: Source or target changed")"
+      msg "[!] Quelle oder Ziel geändert. Abbruch." "[!] Source or target changed. Aborting." >&2
+      return 1
+    fi
+    set_status "$(status_msg "RESTORE: Schreibe RAW-Abbild..." "RESTORE: Writing RAW image...")"
+    run_inhibited "Panzer-RESTORE läuft / running" bash -o pipefail -c "$(declare -f raw_decode)"'
+      raw_decode "$1" "$3" | dd of="$2" bs=4M iflag=fullblock status=progress conv=fsync
+    ' pb-restore "$raw_input" "$restore_disk" "$PASSPHRASE_FILE" || write_rc=$?
+    if (( write_rc != 0 )); then
+      set_status "$(status_msg "FEHLER: Restore unvollständig" "ERROR: incomplete restore")"
+      msg "Schreiben fehlgeschlagen (RC=$write_rc)." "Write failed (RC=$write_rc)."
+      return "$write_rc"
+    fi
+    msg "[✓] Restore abgeschlossen." "[✓] Restore completed."
+    set_status "$(status_msg "RESTORE: Erfolgreich abgeschlossen" "RESTORE: Completed successfully")"
+  ) || return $?
+  [[ -n "$RESTORE_DRY_RUN" ]] || post_action_maybe "restore"
 }
 
 # =====================[ Post Action ]=========================================
@@ -5891,7 +6283,7 @@ menu_backup() {
 
 # =====================[ Menü: Erweiterte Optionen ]===========================
 menu_advanced() {
-  local ch
+  local ch fit_dir
   while true; do
     { clear 2>/dev/null || printf '\033c'; } || true
     echo "=========================================="
@@ -5906,9 +6298,10 @@ menu_advanced() {
       echo "5) Laufenden Vorgang stoppen"
       echo "6) Eingefrorene Proxmox-Gäste freigeben"
       echo "7) Diagnosebericht exportieren (Kennwörter werden entfernt)"
+      echo "8) RAW auf kleinere Disk (experimentell, Arbeitskopie erforderlich)"
       echo "0) Zurück"
       echo ""
-      read -rp "Auswahl (0-7): " ch || return 0
+      read -rp "Auswahl (0-8): " ch || return 0
     else
       echo "1) Check Proxmox readiness (technical report)"
       echo "2) Restore: check only (dry run, no write)"
@@ -5917,9 +6310,10 @@ menu_advanced() {
       echo "5) Stop running job"
       echo "6) Release frozen Proxmox guests"
       echo "7) Export diagnostics report (passwords are removed)"
+      echo "8) RAW to a smaller disk (experimental, working copy required)"
       echo "0) Back"
       echo ""
-      read -rp "Choice (0-7): " ch || return 0
+      read -rp "Choice (0-8): " ch || return 0
     fi
     case "${ch:-}" in
       1)
@@ -5947,6 +6341,18 @@ menu_advanced() {
       6) msg "[*] Gebe eingefrorene Gäste frei ..." "[*] Releasing frozen guests ..."
          resume_orphans; pause_enter ;;
       7) run_diag_export; pause_enter ;;
+      8) M "Nur GPT, UEFI x64 und ext4. Das Arbeitsverzeichnis enthält vorübergehend das entpackte Abbild." \
+           "GPT, UEFI x64 and ext4 only. The working directory temporarily holds the decoded image."
+         read -rp "$(L 'Privates Arbeitsverzeichnis (leer = zurück): ' 'Private working directory (empty = back): ')" fit_dir || return 0
+         [[ -n "$fit_dir" ]] || continue
+         (
+           RESTORE_FIT_DIR="$fit_dir"; SELECT_BACKUP=true; POST_ACTION=none
+           if ! ASK "Nach der Prüfung auch das Schreiben anbieten?" "Offer to write after checking?"; then
+             RESTORE_DRY_RUN=--dry-run
+           fi
+           restore_dispatch
+         ) || true
+         pause_enter ;;
       0) return 0 ;;
       *) M "Ungültige Auswahl" "Invalid selection"; sleep 1 ;;
     esac
@@ -5964,13 +6370,19 @@ Erkannt:
 
 Aufruf:
   $0 backup  [--mode raw|pve-dr] [--dry-run] [--name NAME] [--compress] [--zstd-level N] [--encrypt|--no-encrypt] [--passfile FILE] [--post reboot|shutdown|none] [--select-backup] [--disk /dev/XYZ] [--force-space] [--no-space-estimate] [--quiesce] [--quiesce-max-sec N]
-  $0 restore [--dry-run] [--select-disk] [--target /dev/sdX] [--post reboot|shutdown|none] [--passfile FILE] [--select-backup] [--disk /dev/XYZ]
+  $0 restore [--dry-run [--target-bytes N]] [--fit DIR [--luks-passfile FILE]] [--select-disk] [--target /dev/sdX] [--post reboot|shutdown|none] [--passfile FILE] [--select-backup] [--disk /dev/XYZ]
   $0 verify
   $0 diag                     # Diagnosebericht (sensible Werte werden entfernt)
   $0 status
   $0 log    [--lines N] [--file PATH]
   $0 stop
   $0         # interaktives Menü
+
+RAW-Restore:
+  --target-bytes N   Zielgröße ohne Disk simulieren (nur --dry-run).
+  --fit DIR          Experimentell: kleinere Disk über eine entpackte Arbeitskopie
+                     in DIR. GPT, UEFI x64, ext4, optional LUKS und einfaches LVM.
+                     Auch --dry-run schreibt die Arbeitskopie und entfernt sie wieder.
 
 Backup-Modi:
   --mode raw       Standard: komplette Systemdisk als Rohabbild (dd|zstd|gpg).
@@ -6013,13 +6425,19 @@ Detected:
 
 Usage:
   $0 backup  [--mode raw|pve-dr] [--dry-run] [--name NAME] [--compress] [--zstd-level N] [--encrypt|--no-encrypt] [--passfile FILE] [--post reboot|shutdown|none] [--select-backup] [--disk /dev/XYZ] [--force-space] [--no-space-estimate] [--quiesce] [--quiesce-max-sec N]
-  $0 restore [--dry-run] [--select-disk] [--target /dev/sdX] [--post reboot|shutdown|none] [--passfile FILE] [--select-backup] [--disk /dev/XYZ]
+  $0 restore [--dry-run [--target-bytes N]] [--fit DIR [--luks-passfile FILE]] [--select-disk] [--target /dev/sdX] [--post reboot|shutdown|none] [--passfile FILE] [--select-backup] [--disk /dev/XYZ]
   $0 verify
   $0 diag                     # diagnostics report (sensitive values are removed)
   $0 status
   $0 log    [--lines N] [--file PATH]
   $0 stop
   $0         # interactive menu
+
+RAW restore:
+  --target-bytes N   Simulate capacity without a disk (--dry-run only).
+  --fit DIR          Experimental: smaller disk via a decoded working image in DIR.
+                     GPT, UEFI x64, ext4, optional LUKS and simple LVM.
+                     Even --dry-run creates and removes the working image.
 
 Backup modes:
   --mode raw       Default: image the whole system disk (dd|zstd|gpg).
@@ -6069,7 +6487,7 @@ if [[ $# -gt 0 ]]; then
       backup_dispatch || PB_EXIT_RC=$? ;;
     restore)
       shift; parse_restore_flags "$@" >/dev/null
-      if [[ -t 0 && -t 1 && -z "${POST_ACTION_PRESET:-}" ]]; then
+      if [[ -t 0 && -t 1 && -z "$RESTORE_DRY_RUN" && -z "${POST_ACTION_PRESET:-}" ]]; then
         prompt_post_action "Restore"
       fi
       restore_dispatch || PB_EXIT_RC=$? ;;
